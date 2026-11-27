@@ -108,6 +108,20 @@ void PluginState::poll()
 	engine_->setLiveCameras(live);
 }
 
+bool PluginState::cameraLive(const std::string &cameraId) const
+{
+	const Camera *c = settings_.findCamera(cameraId);
+	if (!c || c->obsSource.empty())
+		return false;
+	bool live = false;
+	obs_source_t *src = obs_get_source_by_name(c->obsSource.c_str());
+	if (src) {
+		live = obs_source_active(src);
+		obs_source_release(src);
+	}
+	return live;
+}
+
 void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool studioMode)
 {
 	if (!settings_.scenePresetsEnabled || sceneName.isEmpty())
@@ -120,6 +134,13 @@ void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool st
 		bool wantPreview = sp.onPreview && studioMode;
 		if (wantPreview != preview)
 			continue;
+		if (preview && cameraLive(sp.cameraId)) {
+			// a câmera desta cena está no ar agora: mover mostraria o movimento na transmissão
+			const Camera *cam = settings_.findCamera(sp.cameraId);
+			engine_->notify("Cena \"" + name + "\": " + (cam ? cam->name : std::string("câmera")) +
+					" está no ar; o preset " + std::to_string(sp.slot) + " não foi enviado.");
+			continue;
+		}
 		engine_->recallPresetOn(sp.cameraId, sp.slot);
 		obs_log(LOG_INFO, "cena \"%s\": preset %d", name.c_str(), sp.slot);
 	}

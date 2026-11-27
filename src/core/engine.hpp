@@ -81,6 +81,7 @@ public:
 	InputView inputView() const;
 	std::vector<std::string> joystickDevices() const;
 	std::vector<std::string> takeMessages();
+	void notify(const std::string &m) { post(m); }
 	// Verdadeiro uma vez depois que o motor trocou a câmera ativa sozinho (controle/atalho).
 	bool takeActiveCameraChanged(std::string &id);
 

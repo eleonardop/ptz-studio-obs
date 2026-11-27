@@ -16,7 +16,7 @@ Um plug-in nativo do OBS Studio (C++ com Qt 6, igual aos plug-ins oficiais) que 
 | Velocidade de zoom/pan/tilt de 1% a 100% (painel e configurações) | painel + aba Movimento |
 | Evitar movimentos indevidos (tolerância contra diagonal, um eixo por vez, preset ganha do analógico, sem soma painel + controle) | `motion.cpp`, `controller.cpp` |
 | **Extra:** Pan/Tilt mais lento conforme o zoom fecha (posição lida da câmera) | `controller.cpp`, `engine.cpp` |
-| **Extra:** Preset ligado à cena (Prévia ou Programa) | `plugin-state.cpp`, aba Cenas e ao vivo |
+| **Extra:** Preset ligado à cena (Prévia ou Programa; não envia se a câmera da cena já estiver no ar) | `plugin-state.cpp`, aba Cenas e ao vivo |
 | **Extra:** Aviso "NO AR" e velocidade limitada com a câmera no ar | `plugin-state.cpp`, painel |
 | **Extra:** Atalhos do OBS (servem para Stream Deck) | `src/plugin-main.cpp` |
 
@@ -84,6 +84,7 @@ Nenhum destes foi simulado ou dado como aprovado. Eles precisam ser feitos no PC
 | 10 | Redução com o zoom | Zoom no máximo e mover | Movimento bem mais lento; "P/T ×…" no painel |
 | 11 | Presets | Gravar e acionar pelo painel, controle e atalho | A câmera vai ao preset |
 | 12 | Preset por cena | Ligar uma cena a um preset e trocar de cena | A câmera vai ao preset (Prévia no Modo Estúdio) |
+| 12b | Proteção da cena | No Modo Estúdio, pôr na Prévia uma cena com a câmera que está no Programa | O preset não é enviado; aviso no painel |
 | 13 | NO AR | Escolher a fonte da câmera e colocar a cena no Programa | "NO AR" aparece; velocidade limitada |
 | 14 | Brilho e exposição | Botões Brilho/Exp | Se a LJ510 não aceitar o brilho (04 A1), o painel avisa |
 | 15 | Controle em segundo plano | Usar o controle com outra janela em primeiro plano | O controle continua funcionando |

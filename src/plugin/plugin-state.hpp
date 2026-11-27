@@ -39,6 +39,7 @@ signals:
 private:
 	PluginState();
 	void poll(); // ao vivo + câmera trocada pelo controle
+	bool cameraLive(const std::string &cameraId) const;
 
 	std::unique_ptr<Engine> engine_;
 	Settings settings_;

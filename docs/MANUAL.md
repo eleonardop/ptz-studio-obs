@@ -147,6 +147,10 @@ Aba **Cenas e ao vivo > Preset ligado à cena**:
 
 Fora do Modo Estúdio não existe Prévia, então vale a troca do Programa.
 
+Proteção: se a câmera da cena colocada na Prévia **já estiver no ar** (a fonte dela no Programa), o preset não é
+enviado e o painel avisa. Assim a transmissão nunca mostra a câmera se deslocando. Para isso funcionar, preencha a
+**Fonte no OBS** de cada câmera.
+
 ---
 
 ## 7. Câmera no ar

@@ -856,7 +856,8 @@ QWidget *SettingsDialog::buildScenes()
 	bb->addStretch(1);
 	gv->addLayout(bb);
 	gv->addWidget(hint("\"Ao entrar na Prévia\" (recomendado, Modo Estúdio): a câmera se posiciona antes de a cena "
-			   "ir ao ar. Fora do Modo Estúdio, vale a troca do Programa."));
+			   "ir ao ar. Se a câmera dessa cena já estiver no ar, o preset NÃO é enviado (para não mostrar o movimento). "
+			   "Fora do Modo Estúdio, vale a troca do Programa."));
 	v->addWidget(g, 1);
 
 	auto *lg = new QGroupBox("Câmera no ar", w);
