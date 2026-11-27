@@ -1,0 +1,551 @@
+// PTZ Studio OBS - rede
+// Copyright (C) 2026 eleonardop - GPL-2.0-or-later
+#include "net.hpp"
+#include "input.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <set>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
+using socklen_t = int;
+static constexpr intptr_t kInvalid = (intptr_t)INVALID_SOCKET;
+static void closesock(intptr_t s)
+{
+	closesocket((SOCKET)s);
+}
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static constexpr intptr_t kInvalid = -1;
+static void closesock(intptr_t s)
+{
+	::close((int)s);
+}
+#endif
+
+namespace ptz {
+
+void netInit()
+{
+#ifdef _WIN32
+	static bool done = false;
+	if (!done) {
+		WSADATA w;
+		WSAStartup(MAKEWORD(2, 2), &w);
+		done = true;
+	}
+#endif
+}
+
+bool parseIPv4(const std::string &ip)
+{
+	in_addr a{};
+	return inet_pton(AF_INET, ip.c_str(), &a) == 1;
+}
+
+static bool makeAddr(const std::string &ip, int port, sockaddr_in &sa)
+{
+	std::memset(&sa, 0, sizeof sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	return inet_pton(AF_INET, ip.c_str(), &sa.sin_addr) == 1;
+}
+
+UdpSocket::UdpSocket() : fd_(kInvalid) {}
+UdpSocket::~UdpSocket()
+{
+	close();
+}
+
+bool UdpSocket::isOpen() const
+{
+	return fd_ != kInvalid;
+}
+
+bool UdpSocket::open(std::string &error)
+{
+	netInit();
+	close();
+	intptr_t s = (intptr_t)::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (s == kInvalid) {
+		error = "não foi possível abrir o socket UDP";
+		return false;
+	}
+#ifdef _WIN32
+	// Sem isto, um ICMP "porta inalcançável" faz o PRÓXIMO envio/recepção falhar.
+	BOOL off = FALSE;
+	DWORD ret = 0;
+	WSAIoctl((SOCKET)s, SIO_UDP_CONNRESET, &off, sizeof off, nullptr, 0, &ret, nullptr, nullptr);
+#endif
+	fd_ = s;
+	return true;
+}
+
+bool UdpSocket::connectTo(const std::string &ip, int port, std::string &error)
+{
+	sockaddr_in sa;
+	if (!makeAddr(ip, port, sa)) {
+		error = "endereço IP inválido: \"" + ip + "\" (use o formato 192.168.1.100)";
+		return false;
+	}
+	if (::connect((decltype(::socket(0, 0, 0)))fd_, (sockaddr *)&sa, sizeof sa) != 0) {
+		error = "falha ao preparar o envio para " + ip;
+		return false;
+	}
+	return true;
+}
+
+bool UdpSocket::send(const Bytes &d)
+{
+	if (fd_ == kInvalid)
+		return false;
+	auto n = ::send((decltype(::socket(0, 0, 0)))fd_, (const char *)d.data(), (int)d.size(), 0);
+	return n == (decltype(n))d.size();
+}
+
+bool UdpSocket::sendTo(const Bytes &d, const std::string &ip, int port)
+{
+	sockaddr_in sa;
+	if (fd_ == kInvalid || !makeAddr(ip, port, sa))
+		return false;
+	auto n = ::sendto((decltype(::socket(0, 0, 0)))fd_, (const char *)d.data(), (int)d.size(), 0, (sockaddr *)&sa,
+			  sizeof sa);
+	return n == (decltype(n))d.size();
+}
+
+bool UdpSocket::receive(Bytes &out, int timeoutMs, std::string *fromIp)
+{
+	if (fd_ == kInvalid)
+		return false;
+#ifdef _WIN32
+	fd_set rs;
+	FD_ZERO(&rs);
+	FD_SET((SOCKET)fd_, &rs);
+	timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+	int r = ::select(0, &rs, nullptr, nullptr, &tv);
+	if (r <= 0)
+		return false;
+#else
+	pollfd p{(int)fd_, POLLIN, 0};
+	int r = ::poll(&p, 1, timeoutMs);
+	if (r <= 0 || !(p.revents & POLLIN))
+		return false;
+#endif
+	uint8_t buf[2048];
+	sockaddr_in from{};
+	socklen_t len = sizeof from;
+	auto n = ::recvfrom((decltype(::socket(0, 0, 0)))fd_, (char *)buf, sizeof buf, 0, (sockaddr *)&from, &len);
+	if (n <= 0)
+		return false;
+	out.assign(buf, buf + n);
+	if (fromIp) {
+		char s[INET_ADDRSTRLEN] = {0};
+		inet_ntop(AF_INET, &from.sin_addr, s, sizeof s);
+		*fromIp = s;
+	}
+	return true;
+}
+
+void UdpSocket::close()
+{
+	if (fd_ != kInvalid) {
+		closesock(fd_);
+		fd_ = kInvalid;
+	}
+}
+
+const char *linkStateName(LinkState s)
+{
+	switch (s) {
+	case LinkState::Desconectado:
+		return "Desconectada";
+	case LinkState::Conectando:
+		return "Conectando";
+	case LinkState::Conectado:
+		return "Conectada";
+	case LinkState::Erro:
+		return "Erro de comunicação";
+	}
+	return "?";
+}
+
+// ---------------------------------------------------------------- ViscaClient
+
+ViscaClient::ViscaClient() = default;
+
+ViscaClient::~ViscaClient()
+{
+	disconnect();
+}
+
+void ViscaClient::setHandlers(ResponseHandler r, StateHandler s)
+{
+	std::lock_guard<std::mutex> g(mu_);
+	onResponse_ = std::move(r);
+	onState_ = std::move(s);
+}
+
+std::string ViscaClient::detail() const
+{
+	std::lock_guard<std::mutex> g(mu_);
+	return detail_;
+}
+
+std::string ViscaClient::cameraId() const
+{
+	std::lock_guard<std::mutex> g(mu_);
+	return cam_.id;
+}
+
+void ViscaClient::setState(LinkState s, const std::string &detail)
+{
+	StateHandler h;
+	LinkState old;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		old = state_.exchange(s);
+		bool same = old == s && detail_ == detail;
+		detail_ = detail;
+		if (same)
+			return;
+		h = onState_;
+	}
+	if (h) {
+		try {
+			h(s, detail);
+		} catch (...) {
+		}
+	}
+}
+
+bool ViscaClient::openSocket(std::string &err)
+{
+	auto s = std::make_shared<UdpSocket>();
+	if (!s->open(err))
+		return false;
+	if (!s->connectTo(cam_.ip, cam_.port, err))
+		return false;
+	seq_ = 0;
+	if (cam_.transport == Transport::ViscaOverIp)
+		s->send(framing::resetSequence()); // câmera que guardou a sequência anterior ignoraria os comandos novos
+	sock_ = s;
+	return true;
+}
+
+void ViscaClient::connect(const Camera &cam)
+{
+	disconnect();
+	std::string err;
+	int gen;
+	bool ok;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		cam_ = cam;
+		failures_ = 0;
+		gen = ++gen_;
+		ok = openSocket(err);
+		if (ok)
+			running_ = true;
+	}
+	if (!ok) {
+		setState(LinkState::Erro, err);
+		return;
+	}
+	setState(LinkState::Conectando, "Conectando a " + cam.ip + ":" + std::to_string(cam.port) + "...");
+	std::shared_ptr<UdpSocket> s;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		s = sock_;
+	}
+	recvThread_ = std::thread([this, s, gen] { recvLoop(s, gen); });
+	healthThread_ = std::thread([this, gen] { healthLoop(gen); });
+}
+
+void ViscaClient::disconnect()
+{
+	running_ = false;
+	++gen_;
+	{
+		std::lock_guard<std::mutex> g(stopMu_);
+	}
+	stopCv_.notify_all();
+	inqCv_.notify_all();
+	if (recvThread_.joinable())
+		recvThread_.join();
+	if (healthThread_.joinable())
+		healthThread_.join();
+	std::lock_guard<std::mutex> g(mu_);
+	if (sock_)
+		sock_->close();
+	sock_.reset();
+	state_ = LinkState::Desconectado;
+	detail_ = "Sem conexão";
+}
+
+long long ViscaClient::sendRaw(const Bytes &payload, PayloadType type)
+{
+	std::shared_ptr<UdpSocket> s;
+	Bytes data;
+	long long seq = -1;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		s = sock_;
+		if (!s || !running_)
+			return -1;
+		if (cam_.transport == Transport::ViscaOverIp) {
+			seq = seq_;
+			data = framing::wrap(payload, seq_++, type);
+		} else {
+			data = payload;
+		}
+	}
+	if (!s->send(data))
+		setState(LinkState::Erro, "o envio para a câmera falhou");
+	return seq;
+}
+
+void ViscaClient::send(const Bytes &payload)
+{
+	sendRaw(payload, PayloadType::Command);
+}
+
+void ViscaClient::handle(const Bytes &buf)
+{
+	Transport t;
+	ResponseHandler h;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		t = cam_.transport;
+		h = onResponse_;
+	}
+	Response resp = Response::parse(buf, t);
+	{
+		std::lock_guard<std::mutex> g(inqMu_);
+		if (inqActive_ && !inqDone_) {
+			bool seqOk = !(inqSeq_ >= 0 && resp.seq && *resp.seq != (uint32_t)inqSeq_);
+			bool accepted = false;
+			if (seqOk) {
+				if (resp.kind == ResponseKind::Inquerito)
+					accepted = !inqAccept_ || inqAccept_(resp.payload);
+				else if (resp.kind == ResponseKind::Erro) {
+					uint8_t c = resp.errorCode();
+					accepted = c == 0x01 || c == 0x02 || c == 0x41;
+				}
+			}
+			if (accepted) {
+				inqResult_ = resp;
+				inqDone_ = true;
+				inqCv_.notify_all();
+			}
+		}
+	}
+	failures_ = 0;
+	lastRx_ = monoNow();
+	if (state_.load() != LinkState::Conectado)
+		setState(LinkState::Conectado, "Câmera respondendo");
+	if (h) {
+		try {
+			h(resp);
+		} catch (...) {
+		}
+	}
+}
+
+void ViscaClient::recvLoop(std::shared_ptr<UdpSocket> s, int gen)
+{
+	while (running_ && gen == gen_.load()) {
+		std::shared_ptr<UdpSocket> cur;
+		{
+			std::lock_guard<std::mutex> g(mu_);
+			cur = sock_;
+		}
+		if (!cur) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			continue;
+		}
+		s = cur;
+		Bytes buf;
+		if (s->receive(buf, 200)) {
+			try {
+				handle(buf);
+			} catch (...) {
+			}
+		}
+	}
+}
+
+bool ViscaClient::inquire(const Bytes &inquiry, int timeoutMs, Response &out, std::function<bool(const Bytes &)> accept)
+{
+	if (!running_)
+		return false;
+	std::lock_guard<std::mutex> gate(inqGate_);
+	{
+		std::lock_guard<std::mutex> g(inqMu_);
+		inqActive_ = true;
+		inqDone_ = false;
+		inqAccept_ = std::move(accept);
+		inqSeq_ = -1;
+	}
+	long long seq = sendRaw(inquiry, PayloadType::Inquiry);
+	std::unique_lock<std::mutex> lk(inqMu_);
+	inqSeq_ = seq;
+	bool ok = inqCv_.wait_for(lk, std::chrono::milliseconds(std::max(50, timeoutMs)),
+				  [&] { return inqDone_ || !running_; }) &&
+		  inqDone_;
+	if (ok)
+		out = inqResult_;
+	inqActive_ = false;
+	lk.unlock();
+	if (!ok && running_) {
+		// resposta atrasada não pode ser confundida com a da próxima consulta
+		std::unique_lock<std::mutex> sl(stopMu_);
+		stopCv_.wait_for(sl, std::chrono::milliseconds(120), [&] { return !running_.load(); });
+	}
+	return ok;
+}
+
+void ViscaClient::healthLoop(int gen)
+{
+	auto sleepFor = [&](int ms) {
+		std::unique_lock<std::mutex> sl(stopMu_);
+		return !stopCv_.wait_for(sl, std::chrono::milliseconds(ms),
+					 [&] { return !running_.load() || gen != gen_.load(); });
+	};
+	if (!sleepFor(800))
+		return;
+	while (running_ && gen == gen_.load()) {
+		int pause = 3000;
+		Camera cam;
+		{
+			std::lock_guard<std::mutex> g(mu_);
+			cam = cam_;
+		}
+		if (cam.healthCheck) {
+			double start = monoNow();
+			Response r;
+			bool ok = inquire(visca::versionInquiry(cam.viscaAddress), 1200, r);
+			if (ok)
+				rtt_ = (monoNow() - start) * 1000.0;
+			if (!ok && lastRx_.load() >= start)
+				ok = true; // qualquer datagrama recebido prova que a câmera está viva
+			if (gen != gen_.load())
+				return;
+			if (!ok) {
+				int f = ++failures_;
+				pause = 1500;
+				if (f >= 2 && f % 2 == 0) {
+					std::string err;
+					std::lock_guard<std::mutex> g(mu_);
+					if (sock_)
+						sock_->close();
+					sock_.reset();
+					openSocket(err); // o endereço local do PC pode ter mudado
+				}
+				if (f >= 3)
+					setState(LinkState::Desconectado, "Sem resposta da câmera (tentando de novo...)");
+				else
+					setState(LinkState::Erro, "Sem resposta (" + std::to_string(f) + "/3)");
+			}
+		} else if (state_.load() == LinkState::Conectando) {
+			setState(LinkState::Conectado, "Monitor de conexão desligado");
+		}
+		if (!sleepFor(pause))
+			return;
+	}
+}
+
+// ---------------------------------------------------------------- pesquisa
+
+namespace discovery {
+
+std::vector<std::string> onvifProbe(int timeoutMs)
+{
+	std::vector<std::string> ips;
+	UdpSocket s;
+	std::string err;
+	if (!s.open(err))
+		return ips;
+	std::string probe =
+		"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+		"<e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\" "
+		"xmlns:w=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+		"xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" "
+		"xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\">"
+		"<e:Header><w:MessageID>uuid:" +
+		newId() + "-ptz-studio-obs</w:MessageID>"
+			  "<w:To e:mustUnderstand=\"true\">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>"
+			  "<w:Action e:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe"
+			  "</w:Action></e:Header>"
+			  "<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>";
+	Bytes data(probe.begin(), probe.end());
+	s.sendTo(data, "239.255.255.250", 3702);
+	std::set<std::string> seen;
+	double end = monoNow() + timeoutMs / 1000.0;
+	while (true) {
+		int left = (int)((end - monoNow()) * 1000);
+		if (left <= 0)
+			break;
+		Bytes buf;
+		std::string from;
+		if (s.receive(buf, left, &from) && !from.empty() && seen.insert(from).second)
+			ips.push_back(from);
+	}
+	return ips;
+}
+
+std::vector<ProbeResult> probeCamera(const std::string &ip, int viscaAddress, int timeoutMs, int extraPort)
+{
+	std::vector<int> ports = {1259, 52381};
+	if (extraPort >= 1 && extraPort <= 65535 && std::find(ports.begin(), ports.end(), extraPort) == ports.end())
+		ports.push_back(extraPort);
+	std::vector<ProbeResult> out;
+	for (int port : ports) {
+		for (Transport t : {Transport::UdpPuro, Transport::ViscaOverIp}) {
+			ProbeResult pr;
+			pr.ip = ip;
+			pr.port = port;
+			pr.transport = t;
+			UdpSocket s;
+			std::string err;
+			if (s.open(err) && s.connectTo(ip, port, err)) {
+				Bytes payload = visca::versionInquiry(viscaAddress);
+				Bytes data = t == Transport::ViscaOverIp ? framing::wrap(payload, 0, PayloadType::Inquiry)
+									 : payload;
+				double t0 = monoNow();
+				s.send(data);
+				Bytes r;
+				double end = t0 + timeoutMs / 1000.0;
+				while (true) {
+					int left = (int)((end - monoNow()) * 1000);
+					if (left <= 0 || !s.receive(r, left))
+						break;
+					if (Response::parse(r, t).kind != ResponseKind::Desconhecida) {
+						pr.responded = true;
+						pr.ms = (monoNow() - t0) * 1000.0;
+						break;
+					}
+				}
+			}
+			out.push_back(pr);
+		}
+	}
+	return out;
+}
+
+} // namespace discovery
+
+} // namespace ptz

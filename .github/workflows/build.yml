@@ -1,0 +1,70 @@
+name: Compilar PTZ Studio para OBS
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  logica:
+    name: Testes da lógica (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar e rodar os testes (com detectores de erro de memória e de threads)
+        run: |
+          SRC="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/platform/joystick-dinput.cpp"
+          g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -pthread tests/core-tests.cpp $SRC -o core-tests
+          ./core-tests
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -pthread tests/engine-sim-test.cpp $SRC -o sim-asan
+          ./sim-asan
+          g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/engine-sim-test.cpp $SRC -o sim-tsan
+          ./sim-tsan
+
+  windows:
+    name: Plug-in e instalador (Windows x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar (baixa as fontes do OBS, dependências e Qt)
+        shell: pwsh
+        run: cmake --preset windows-x64
+
+      - name: Compilar
+        shell: pwsh
+        run: cmake --build --preset windows-x64 --config RelWithDebInfo --parallel
+
+      - name: Testes da lógica (Windows)
+        shell: pwsh
+        run: ./build_x64/RelWithDebInfo/ptz-core-tests.exe
+
+      - name: Montar a pasta do plug-in
+        shell: pwsh
+        run: cmake --install build_x64 --prefix release --config RelWithDebInfo
+
+      - name: Gerar instalador
+        shell: pwsh
+        run: |
+          $ver = (Get-Content buildspec.json -Raw | ConvertFrom-Json).version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc "/DMyAppVersion=$ver" installer/ptz-studio-obs.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup falhou" }
+
+      - name: Pacote ZIP (instalação manual)
+        shell: pwsh
+        run: |
+          $ver = (Get-Content buildspec.json -Raw | ConvertFrom-Json).version
+          Remove-Item release/ptz-studio-obs/bin/64bit/*.pdb -ErrorAction SilentlyContinue
+          Copy-Item release/ptz-studio-obs/bin/64bit/ptz-studio-obs.dll release/ptz-studio-obs/ptz-studio-obs.dll
+          Copy-Item docs/MANUAL.md release/ptz-studio-obs/MANUAL.txt
+          Compress-Archive -Path release/ptz-studio-obs -DestinationPath "release/PTZ-Studio-OBS-$ver-manual.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PTZ-Studio-OBS-Windows
+          path: |
+            release/PTZ-Studio-OBS-Instalador-*.exe
+            release/PTZ-Studio-OBS-*-manual.zip

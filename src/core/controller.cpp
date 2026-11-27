@@ -1,0 +1,595 @@
+// PTZ Studio OBS - controlador
+// Copyright (C) 2026 eleonardop - GPL-2.0-or-later
+#include "controller.hpp"
+#include "input.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <thread>
+
+namespace ptz {
+
+static double clampd(double v, double lo, double hi)
+{
+	return std::max(lo, std::min(hi, v));
+}
+
+static const double kStopSchedule[] = {0.030, 0.090, 0.250, 0.600, 1.200, 2.000, 3.500, 5.500};
+static constexpr int kStopSteps = 8;
+static constexpr double kUseThreshold = 0.02;
+
+bool Controller::StopRepeat::due(double now)
+{
+	if (step >= kStopSteps)
+		return false;
+	if (!anchored) {
+		at = now;
+		anchored = true;
+		return false;
+	}
+	if (now - at < kStopSchedule[step])
+		return false;
+	step++;
+	return true;
+}
+
+Controller::Controller(Sender tx) : tx_(std::move(tx)) {}
+
+void Controller::setMessenger(Messenger m)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	msg_ = std::move(m);
+}
+
+void Controller::setCamera(const Camera &cam)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	bool changed = cam.id != cam_.id || cam.ip != cam_.ip || cam.port != cam_.port ||
+		       cam.viscaAddress != cam_.viscaAddress || cam.transport != cam_.transport;
+	if (changed && (sentPan_ || sentTilt_ || sentZoom_ || sentFocus_))
+		stopAllLocked("troca de câmera");
+	cam_ = cam;
+	addr_.store(cam.viscaAddress);
+	if (changed) {
+		motion_.reset();
+		pend_.reset();
+		travelUntil_ = -1e9;
+		presetLatch_ = false;
+		owner_.reset();
+		requireNeutral_ = true; // a nova câmera só se move depois que as entradas voltarem ao centro
+		zoomFraction_.store(-1);
+	}
+}
+
+void Controller::setMotion(const MotionSettings &m)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	m_ = m;
+}
+
+void Controller::tx(const Bytes &b)
+{
+	if (tx_)
+		tx_(b);
+}
+
+void Controller::say(const std::string &s)
+{
+	try {
+		if (msg_)
+			msg_(s);
+	} catch (...) {
+	}
+}
+
+void Controller::setAnalog(Source src, double x, double y, double z, double now)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (src == Source::Fisico) {
+		px_ = x;
+		py_ = y;
+		pz_ = z;
+	} else {
+		ux_ = x;
+		uy_ = y;
+		uz_ = z;
+	}
+	lastInput_ = now;
+}
+
+void Controller::setDigital(int pan, int tilt, int zoom, int focus)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	digPan_ = pan;
+	digTilt_ = tilt;
+	digZoom_ = zoom;
+	digFocus_ = focus;
+}
+
+void Controller::setTriggerZoom(double z)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	trigZoom_ = std::isnan(z) ? 0 : clampd(z, -1, 1);
+}
+
+void Controller::setUiFocus(int dir)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	uiFocus_ = dir > 0 ? 1 : dir < 0 ? -1 : 0;
+}
+
+void Controller::requestUiControl()
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	owner_ = Source::Tela;
+	suppressPhysical_ = true;
+}
+
+bool Controller::isActive(double x, double y, double z) const
+{
+	return std::fabs(x) > std::max(kUseThreshold, m_.pan.deadzone) ||
+	       std::fabs(y) > std::max(kUseThreshold, m_.tilt.deadzone) ||
+	       std::fabs(z) > std::max(kUseThreshold, m_.zoom.deadzone);
+}
+
+// Nunca soma as duas entradas: quem saiu do centro primeiro comanda até voltar ao centro. Empate: o controle físico.
+void Controller::pickInput(double &x, double &y, double &z)
+{
+	bool physical = isActive(px_, py_, pz_);
+	bool ui = isActive(ux_, uy_, uz_);
+	if (suppressPhysical_) {
+		if (!physical)
+			suppressPhysical_ = false;
+		else
+			physical = false;
+	}
+	if (owner_ == Source::Fisico && !physical)
+		owner_.reset();
+	if (owner_ == Source::Tela && !ui)
+		owner_.reset();
+	if (!owner_) {
+		if (physical)
+			owner_ = Source::Fisico;
+		else if (ui)
+			owner_ = Source::Tela;
+	}
+	x = y = z = 0;
+	if (owner_ == Source::Tela) {
+		x = ux_;
+		y = uy_;
+		z = uz_ * clampd(m_.zoomSpeedPercent, 1, 100) / 100.0;
+	} else if (owner_ == Source::Fisico) {
+		x = px_;
+		y = py_;
+		z = pz_;
+	}
+}
+
+int Controller::toInt(double speed, double level, int cameraMax)
+{
+	if (std::fabs(speed) < 0.5)
+		return 0;
+	int i = (int)std::max(1.0, std::round(std::fabs(speed) * level));
+	int s = speed > 0 ? 1 : -1;
+	return s * std::min(i, std::max(1, cameraMax));
+}
+
+void Controller::tick(double dt, double now)
+{
+	lastTick_.store(monoNow());
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (tripFlag_.exchange(0) == 1)
+		consumeTrip();
+	servicePending(now);
+
+	double ax, ay, az;
+	pickInput(ax, ay, az);
+	double zpct = clampd(m_.zoomSpeedPercent, 1, 100) / 100.0;
+	ax = clampd(ax + digPan_, -1, 1);
+	ay = clampd(ay + digTilt_, -1, 1);
+	az = clampd(az + digZoom_ * zpct + trigZoom_, -1, 1);
+	int focus = std::max(-1, std::min(1, digFocus_ + uiFocus_));
+
+	bool neutral = focus == 0 && !isActive(ax, ay, az);
+	if (requireNeutral_ || presetLatch_) {
+		if (neutral) {
+			requireNeutral_ = false;
+			presetLatch_ = false;
+		} else {
+			settle(now);
+			return;
+		}
+	}
+
+	bool mv = sentPan_ || sentTilt_ || sentZoom_;
+	if (mv && (now - lastInput_) * 1000.0 > kWatchdogMs) {
+		safetyStopLocked("sem atualização de entrada (watchdog)");
+		return;
+	}
+
+	// Gatilho de zoom solto: parar na hora, sem rampa.
+	if (trigZoom_ != 0)
+		trigZoomWasOn_ = true;
+	else if (trigZoomWasOn_) {
+		trigZoomWasOn_ = false;
+		if (!isActive(0, 0, az))
+			motion_.resetZoom();
+	}
+
+	MotionOutput o = motion_.process(ax, ay, az, dt, m_);
+	double ptScale = clampd(m_.panTiltSpeedPercent, 1, 100) / 100.0;
+	double zf = m_.reducePanTiltWithZoom ? axismath::zoomSpeedFactor(zoomFraction_.load(), m_.zoomReductionMinPercent)
+					     : 1.0;
+	zoomFactor_.store(zf);
+	double live = clampd(liveFactor_.load(), 0.05, 1.0);
+	ptScale *= zf * live;
+	int pan = toInt(o.pan, ptScale, cam_.maxPanSpeed);
+	int tilt = toInt(o.tilt, ptScale, cam_.maxTiltSpeed);
+	int zoom = toInt(o.zoom, live, cam_.maxZoomSpeed);
+
+	applyPanTilt(pan, tilt, now);
+	applyZoom(zoom, now);
+	applyFocus(focus, now);
+}
+
+void Controller::applyPanTilt(int pan, int tilt, double now)
+{
+	int a = cam_.viscaAddress;
+	if (pan == 0 && tilt == 0) {
+		if (sentPan_ || sentTilt_) {
+			tx(visca::panTiltStop(a));
+			sentPan_ = 0;
+			sentTilt_ = 0;
+			lastPt_ = now;
+			ptRep_.arm();
+		} else if (ptRep_.due(now)) {
+			tx(visca::panTiltStop(a));
+		}
+		return;
+	}
+	bool changed = pan != sentPan_ || tilt != sentTilt_;
+	double since = (now - lastPt_) * 1000.0;
+	if ((changed && since >= cam_.commandIntervalMs) || (!changed && since >= kKeepAliveMs)) {
+		tx(visca::panTiltDrive(a, pan, tilt, cam_.maxPanSpeed, cam_.maxTiltSpeed));
+		sentPan_ = pan;
+		sentTilt_ = tilt;
+		lastPt_ = now;
+		ptRep_.cancel();
+		pend_.reset();
+		travelUntil_ = -1e9; // o operador assumiu: o preset deixa de ser reenviado
+	}
+}
+
+void Controller::applyZoom(int zoom, double now)
+{
+	int a = cam_.viscaAddress;
+	if (zoom == 0) {
+		if (sentZoom_) {
+			tx(visca::zoom(a, 0));
+			sentZoom_ = 0;
+			lastZoom_ = now;
+			zoomRep_.arm();
+		} else if (zoomRep_.due(now)) {
+			tx(visca::zoom(a, 0));
+		}
+		return;
+	}
+	bool changed = zoom != sentZoom_;
+	double since = (now - lastZoom_) * 1000.0;
+	if ((changed && since >= cam_.commandIntervalMs) || (!changed && since >= kKeepAliveMs)) {
+		tx(visca::zoom(a, zoom, cam_.maxZoomSpeed));
+		sentZoom_ = zoom;
+		lastZoom_ = now;
+		zoomRep_.cancel();
+		pend_.reset();
+		travelUntil_ = -1e9;
+	}
+}
+
+void Controller::applyFocus(int dir, double now)
+{
+	if (dir != sentFocus_) {
+		tx(visca::focus(cam_.viscaAddress, dir));
+		sentFocus_ = dir;
+		if (dir == 0)
+			focusRep_.arm();
+		else
+			focusRep_.cancel();
+	} else if (dir == 0 && focusRep_.due(now)) {
+		tx(visca::focus(cam_.viscaAddress, 0));
+	}
+}
+
+void Controller::settle(double now)
+{
+	int a = cam_.viscaAddress;
+	if (ptRep_.due(now))
+		tx(visca::panTiltStop(a));
+	if (zoomRep_.due(now))
+		tx(visca::zoom(a, 0));
+	if (focusRep_.due(now))
+		tx(visca::focus(a, 0));
+}
+
+void Controller::consumeTrip()
+{
+	motion_.reset();
+	sentPan_ = sentTilt_ = sentZoom_ = sentFocus_ = 0;
+	owner_.reset();
+	requireNeutral_ = true;
+	pend_.reset();
+	ptRep_.arm();
+	zoomRep_.arm();
+	focusRep_.arm();
+}
+
+bool Controller::guardianCheck(double nowMono, double limitMs)
+{
+	double last = lastTick_.load();
+	if (last == 0)
+		return false;
+	if ((nowMono - last) * 1000.0 < limitMs)
+		return false;
+	bool mv = sentPan_ || sentTilt_ || sentZoom_ || sentFocus_;
+	if (!mv && tripFlag_.load() == 0)
+		return false;
+	double lt = lastTrip_.load();
+	if (lt != 0 && (nowMono - lt) < 1.5)
+		return false;
+	lastTrip_.store(nowMono);
+	// Parada fora do ciclo normal, sem depender da trava do controlador.
+	int a = addr_.load();
+	for (int i = 0; i < 2; i++) {
+		try {
+			tx(visca::panTiltStop(a));
+			tx(visca::zoom(a, 0));
+			tx(visca::focus(a, 0));
+		} catch (...) {
+		}
+		if (i == 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+	}
+	tripFlag_.store(1);
+	say("Parada de proteção: o ciclo de controle parou de responder");
+	return true;
+}
+
+void Controller::reassertStopIfIdle(double now)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	bool mv = sentPan_ || sentTilt_ || sentZoom_ || sentFocus_;
+	if (mv || now < travelUntil_)
+		return;
+	int a = cam_.viscaAddress;
+	tx(visca::panTiltStop(a));
+	tx(visca::zoom(a, 0));
+	tx(visca::focus(a, 0));
+	ptRep_.arm();
+	zoomRep_.arm();
+	focusRep_.arm();
+}
+
+static std::string describeError(uint8_t code)
+{
+	switch (code) {
+	case 0x02:
+		return "erro de sintaxe";
+	case 0x03:
+		return "memória de comandos cheia";
+	case 0x04:
+		return "comando cancelado";
+	case 0x05:
+		return "sem comando para cancelar";
+	case 0x41:
+		return "comando não executável agora";
+	default: {
+		char b[16];
+		std::snprintf(b, sizeof b, "erro 0x%02X", code);
+		return b;
+	}
+	}
+}
+
+void Controller::onResponse(const Response &r, double now)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (r.kind == ResponseKind::Ack) {
+		ackSupported_ = true;
+		if (pend_)
+			pend_->acksSeen++;
+	} else if (r.kind == ResponseKind::Erro) {
+		uint8_t code = r.errorCode();
+		if (code == 0x02 || code == 0x41) {
+			if (saveWatch_ && now - saveWatch_->second < 2) {
+				int slot = saveWatch_->first;
+				saveWatch_.reset();
+				say("A câmera RECUSOU gravar o preset " + std::to_string(slot) +
+				    ". Confira se esse número existe nela.");
+				return;
+			}
+			if (pend_ && now - pend_->sent < 2) {
+				std::string what = pend_->name;
+				pend_.reset();
+				travelUntil_ = -1e9;
+				say("A câmera RECUSOU " + what + ". Confira se esse número existe nela.");
+				return;
+			}
+		}
+		if (pend_ && (code == 0x03 || code == 0x05))
+			pend_->rejected = true;
+		if (code == 0x03 || code == 0x04 || code == 0x05)
+			return;
+		if (now - lastErrMsg_ < 10)
+			return;
+		lastErrMsg_ = now;
+		say("A câmera recusou um comando: " + describeError(code) + ".");
+	}
+}
+
+void Controller::servicePending(double now)
+{
+	if (!pend_)
+		return;
+	auto &p = *pend_;
+	double age = (now - p.sent) * 1000.0;
+	if (p.rejected) {
+		if (age < 80)
+			return;
+		resend(p, now);
+		return;
+	}
+	if (!ackSupported_) {
+		if (age > 2000)
+			pend_.reset();
+		return;
+	}
+	if (p.acksSeen >= p.acksExpected) {
+		pend_.reset();
+		return;
+	}
+	if (age < 250)
+		return;
+	resend(p, now);
+}
+
+void Controller::resend(Pending &p, double now)
+{
+	if (p.retries >= 2) {
+		std::string n = p.name;
+		pend_.reset();
+		say("Sem confirmação da câmera para " + n + ". Confira a câmera e tente de novo.");
+		return;
+	}
+	p.retries++;
+	p.sent = now;
+	p.acksSeen = 0;
+	p.acksExpected = 1;
+	p.rejected = false;
+	tx(p.packet);
+}
+
+void Controller::stopAll(const std::string &reason)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	stopAllLocked(reason);
+}
+
+void Controller::safetyStop(const std::string &reason)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	safetyStopLocked(reason);
+}
+
+void Controller::stopAllLocked(const std::string &reason)
+{
+	(void)reason;
+	px_ = py_ = pz_ = 0;
+	ux_ = uy_ = uz_ = 0;
+	owner_.reset();
+	suppressPhysical_ = false;
+	presetLatch_ = false;
+	uiFocus_ = 0;
+	travelUntil_ = -1e9;
+	pend_.reset();
+	motion_.reset();
+	int a = cam_.viscaAddress;
+	tx(visca::panTiltStop(a));
+	tx(visca::zoom(a, 0));
+	tx(visca::focus(a, 0));
+	sentPan_ = sentTilt_ = sentZoom_ = sentFocus_ = 0;
+	ptRep_.arm();
+	zoomRep_.arm();
+	focusRep_.arm();
+}
+
+void Controller::safetyStopLocked(const std::string &reason)
+{
+	stopAllLocked(reason);
+	tx(visca::panTiltStop(cam_.viscaAddress)); // repetição deliberada: UDP não garante entrega
+	requireNeutral_ = true;
+	say("Parada de segurança: " + reason);
+}
+
+bool Controller::savePreset(int slot, double now)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	int mx = std::clamp(cam_.presetSlotMax, 0, 254);
+	if (slot < 0 || slot > mx) {
+		say("O preset " + std::to_string(slot) + " está fora da faixa desta câmera (0 a " + std::to_string(mx) +
+		    "). Nada foi gravado.");
+		return false;
+	}
+	tx(visca::presetSet(cam_.viscaAddress, slot));
+	saveWatch_ = std::make_pair(slot, now);
+	return true;
+}
+
+// O preset GANHA do analógico: se ele estiver inclinado, fica ignorado até voltar ao centro.
+bool Controller::recallPreset(int slot, double now)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	int mx = std::clamp(cam_.presetSlotMax, 0, 254);
+	if (slot < 0 || slot > mx) {
+		say("O preset " + std::to_string(slot) + " está fora da faixa desta câmera (0 a " + std::to_string(mx) +
+		    ").");
+		return false;
+	}
+	stopAllLocked("antes de acionar preset");
+	Bytes pkt = visca::presetRecall(cam_.viscaAddress, slot);
+	tx(pkt);
+	ptRep_.cancel();
+	zoomRep_.cancel();
+	focusRep_.cancel();
+	presetLatch_ = true;
+	Pending p;
+	p.packet = pkt;
+	p.name = "o preset " + std::to_string(slot);
+	p.sent = now;
+	p.acksExpected = 4; // 3 paradas + o recall
+	pend_ = p;
+	travelUntil_ = now + kTravelGraceSeconds;
+	travelName_ = "preset " + std::to_string(slot);
+	return true;
+}
+
+void Controller::home(double now)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	stopAllLocked("antes de ir ao Home");
+	Bytes pkt = visca::home(cam_.viscaAddress);
+	tx(pkt);
+	ptRep_.cancel();
+	zoomRep_.cancel();
+	focusRep_.cancel();
+	presetLatch_ = true;
+	Pending p;
+	p.packet = pkt;
+	p.name = "o Home";
+	p.sent = now;
+	p.acksExpected = 4;
+	pend_ = p;
+	travelUntil_ = now + kTravelGraceSeconds;
+	travelName_ = "Home";
+}
+
+bool Controller::waitingNeutral() const
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	return presetLatch_ || requireNeutral_;
+}
+
+std::string Controller::traveling(double now) const
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	return now < travelUntil_ ? travelName_ : std::string();
+}
+
+std::optional<Source> Controller::inControl() const
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	return owner_;
+}
+
+} // namespace ptz
