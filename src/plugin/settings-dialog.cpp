@@ -29,6 +29,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QFrame>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -720,27 +721,33 @@ QWidget *SettingsDialog::axisBox(const QString &title, AxisUi &ui, int hardMax)
 	ui.maxSpeed = spin(1, hardMax, hardMax);
 	ui.curve = new QComboBox(g);
 	ui.curve->addItem("Linear", 0);
-	ui.curve->addItem("Progressiva (começo suave)", 1);
-	ui.curve->addItem("Suave (curva S)", 2);
-	ui.curve->addItem("Agressiva (começo rápido)", 3);
+	ui.curve->addItem("Progressiva", 1);
+	ui.curve->addItem("Suave (S)", 2);
+	ui.curve->addItem("Agressiva", 3);
+	ui.curve->setToolTip("Progressiva: começo bem suave (ajuste fino). Linear: direta. Suave: em S. Agressiva: começo rápido.");
 	ui.exponent = dspin(1.0, 6.0, 0.1, 1);
 	ui.accel = dspin(0, 1000, 5, 0, " /s");
 	ui.decel = dspin(0, 1000, 5, 0, " /s");
 	ui.smoothing = spin(0, 95, 0, " %");
 	ui.softStop = new QCheckBox("Parada suave ao soltar", g);
+	for (QWidget *wd : std::initializer_list<QWidget *>{ui.sensitivity, ui.deadzone, ui.minSpeed, ui.maxSpeed, ui.curve,
+							     ui.exponent, ui.accel, ui.decel, ui.smoothing})
+		wd->setMaximumWidth(120);
 	ui.accel->setToolTip("Quanto a velocidade sobe por segundo ao inclinar (0 = na hora). Menor = partida mais suave.");
 	ui.decel->setToolTip("Quanto a velocidade desce por segundo (0 = na hora).");
 	ui.softStop->setToolTip("Desligado (padrão): soltar o analógico para a câmera imediatamente.");
 	f->addRow(ui.invert);
 	f->addRow("Sensibilidade:", ui.sensitivity);
 	f->addRow("Zona morta:", ui.deadzone);
-	f->addRow(QString("Velocidade mínima (1–%1):").arg(hardMax), ui.minSpeed);
-	f->addRow(QString("Velocidade máxima (1–%1):").arg(hardMax), ui.maxSpeed);
+	f->addRow(QString("Vel. mínima (1–%1):").arg(hardMax), ui.minSpeed);
+	f->addRow(QString("Vel. máxima (1–%1):").arg(hardMax), ui.maxSpeed);
 	f->addRow("Curva:", ui.curve);
-	f->addRow("Intensidade da curva:", ui.exponent);
+	f->addRow("Intensidade:", ui.exponent);
 	f->addRow("Aceleração:", ui.accel);
 	f->addRow("Desaceleração:", ui.decel);
-	f->addRow("Suavização do analógico:", ui.smoothing);
+	f->addRow("Suavização:", ui.smoothing);
+	ui.exponent->setToolTip("Intensidade da curva (1 = linear)");
+	ui.smoothing->setToolTip("Suavização do analógico (filtra tremidas da mão)");
 	f->addRow(ui.softStop);
 	return g;
 }
@@ -798,6 +805,8 @@ QWidget *SettingsDialog::buildMotion()
 	v->addStretch(1);
 	auto *sa = new QScrollArea();
 	sa->setWidgetResizable(true);
+	sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	sa->setFrameShape(QFrame::NoFrame);
 	sa->setWidget(inner);
 	return sa;
 }
@@ -846,6 +855,8 @@ QWidget *SettingsDialog::buildScenes()
 	sceneTable_->setHorizontalHeaderLabels({"Cena", "Câmera", "Preset", "Quando"});
 	sceneTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
 	sceneTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+	sceneTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+	sceneTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
 	sceneTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
 	gv->addWidget(sceneTable_, 1);
 	auto *bb = new QHBoxLayout();
@@ -855,7 +866,7 @@ QWidget *SettingsDialog::buildScenes()
 	bb->addWidget(del);
 	bb->addStretch(1);
 	gv->addLayout(bb);
-	gv->addWidget(hint("\"Ao entrar na Prévia\" (recomendado, Modo Estúdio): a câmera se posiciona antes de a cena "
+	gv->addWidget(hint("\"Na Prévia\" (recomendado, Modo Estúdio): a câmera se posiciona antes de a cena "
 			   "ir ao ar. Se a câmera dessa cena já estiver no ar, o preset NÃO é enviado (para não mostrar o movimento). "
 			   "Fora do Modo Estúdio, vale a troca do Programa."));
 	v->addWidget(g, 1);
@@ -910,8 +921,8 @@ void SettingsDialog::addSceneRow(const ScenePreset &sp)
 	slot->setValue(sp.slot);
 	sceneTable_->setCellWidget(r, 2, slot);
 	auto *when = new QComboBox(sceneTable_);
-	when->addItem("Ao entrar na Prévia", 1);
-	when->addItem("Ao entrar no Programa", 0);
+	when->addItem("Na Prévia", 1);
+	when->addItem("No Programa", 0);
 	selectData(when, sp.onPreview ? 1 : 0);
 	sceneTable_->setCellWidget(r, 3, when);
 }

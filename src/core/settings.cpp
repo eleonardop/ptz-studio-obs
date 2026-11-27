@@ -61,7 +61,12 @@ std::string describe(int id)
 	if (id < 0)
 		return "não detectado";
 	if (id < 128) {
-		std::snprintf(buf, sizeof buf, "Botão %d", id);
+		// nomes do GameSir / Xbox no modo Windows (podem variar em outros controles)
+		static const char *xb[] = {"A", "B", "X", "Y", "LB", "RB", "View", "Menu", "L3", "R3"};
+		if (id < 10)
+			std::snprintf(buf, sizeof buf, "Botão %d (%s)", id, xb[id]);
+		else
+			std::snprintf(buf, sizeof buf, "Botão %d", id);
 		return buf;
 	}
 	switch (id) {
@@ -76,6 +81,10 @@ std::string describe(int id)
 	default:
 		break;
 	}
+	if (id == axisPlus(2))
+		return "Eixo Z (+) · LT";
+	if (id == axisMinus(2))
+		return "Eixo Z (−) · RT";
 	if (id >= 2000 && id < 3000) {
 		std::snprintf(buf, sizeof buf, "Eixo %s (+)", kAxisNames[std::clamp(id - 2000, 0, 7)]);
 		return buf;

@@ -213,6 +213,7 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	focusFar_ = mkButton("Foco +", "Foco mais longe (segure)", this);
 	afBtn_ = mkButton("AF", "Foco automático ligado/desligado", this);
 	afBtn_->setCheckable(true);
+	afBtn_->setStyleSheet("QToolButton:checked{background:#2f6fde;color:white;}");
 	afBtn_->setChecked(true);
 	onePush_ = mkButton("Focar", "Focar agora (1 toque)", this);
 	connect(focusNear_, &QToolButton::pressed, this, [] { PluginState::get().engine().setUiFocus(-1); });

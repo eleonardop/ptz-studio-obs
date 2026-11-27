@@ -142,8 +142,8 @@ Aba **Cenas e ao vivo > Preset ligado à cena**:
 1. Clique em **Adicionar cena**.
 2. Escolha a **Cena** do OBS, a **Câmera** e o número do **Preset**.
 3. Em **Quando**, escolha:
-   * **Ao entrar na Prévia** (recomendado com o Modo Estúdio): a câmera se posiciona antes de a cena ir ao ar.
-   * **Ao entrar no Programa**: a câmera se move quando a cena vai ao ar.
+   * **Na Prévia** (recomendado com o Modo Estúdio): a câmera se posiciona antes de a cena ir ao ar.
+   * **No Programa**: a câmera se move quando a cena vai ao ar.
 
 Fora do Modo Estúdio não existe Prévia, então vale a troca do Programa.
 

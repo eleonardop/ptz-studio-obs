@@ -113,6 +113,14 @@ void Engine::start(const Settings &s, void *nativeWindow)
 	netInit();
 	hwnd_ = nativeWindow;
 	running_ = true;
+	// conexões criadas antes da partida (configuração aplicada cedo) nunca foram abertas: recria todas
+	std::map<std::string, std::shared_ptr<ViscaClient>> old;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		old.swap(clients_);
+	}
+	for (auto &kv : old)
+		kv.second->disconnect();
 	applySettings(s);
 	loopThread_ = std::thread([this] { loop(); });
 	guardianThread_ = std::thread([this] { guardianLoop(); });
