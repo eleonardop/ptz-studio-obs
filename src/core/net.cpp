@@ -17,7 +17,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 using socklen_t = int;
 static constexpr intptr_t kInvalid = (intptr_t)INVALID_SOCKET;
 static void closesock(intptr_t s)
