@@ -7,6 +7,7 @@
 #include "../core/perf.hpp"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QGuiApplication>
@@ -148,6 +149,16 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	gear_->setFixedSize(30, 30);
 	gear_->setFocusPolicy(Qt::NoFocus);
 	connect(gear_, &QToolButton::clicked, this, [this] { openSettingsDialog(this); });
+	// rastreamento por IA: botão pequeno ao lado da engrenagem (aparece conforme o teste de recursos)
+	aiBtn_ = new QToolButton(this);
+	aiBtn_->setText("IA");
+	aiBtn_->setCheckable(true);
+	aiBtn_->setFixedSize(30, 30);
+	aiBtn_->setFocusPolicy(Qt::NoFocus);
+	aiBtn_->setStyleSheet("QToolButton{font-weight:bold;font-size:8pt;}"
+			      "QToolButton:checked{background:#7e57c2;color:white;border:1px solid #b39ddb;border-radius:3px;}");
+	aiBtn_->hide();
+	connect(aiBtn_, &QToolButton::clicked, this, &PtzDock::onAiClicked);
 
 	// setas (Home no centro)
 	arrowsBox_ = new QWidget(this);
@@ -244,7 +255,27 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	sg->addWidget(new QLabel("Zoom", speedBox_), 1, 0);
 	sg->addWidget(zoomSpeed_, 1, 1);
 	sg->addWidget(zoomLbl_, 1, 2);
+	// velocidade de ida ao preset (só aparece se a câmera aceitar o comando; ver o teste de recursos)
+	presetSpeed_ = new QSlider(Qt::Horizontal, speedBox_);
+	presetSpeed_->setRange(1, 100);
+	presetSpeed_->setFocusPolicy(Qt::NoFocus);
+	presetSpeed_->setMinimumWidth(60);
+	presetSpeed_->setToolTip("Velocidade da câmera indo para um preset");
+	presetLbl_ = new QLabel(speedBox_);
+	presetLbl_->setMinimumWidth(34);
+	presetName_ = new QLabel("Preset", speedBox_);
+	sg->addWidget(presetName_, 2, 0);
+	sg->addWidget(presetSpeed_, 2, 1);
+	sg->addWidget(presetLbl_, 2, 2);
 	sv->addLayout(sg);
+	presetFollow_ = new QCheckBox("Preset na mesma velocidade do controle", speedBox_);
+	presetFollow_->setFocusPolicy(Qt::NoFocus);
+	presetFollow_->setStyleSheet("QCheckBox{font-size:8pt;}");
+	presetFollow_->setToolTip("Marcado: o preset anda na velocidade do analógico todo inclinado (barra P/T) e fica "
+				  "mais devagar no ar, se o limite estiver ligado");
+	sv->addWidget(presetFollow_);
+	for (QWidget *wd : std::initializer_list<QWidget *>{presetName_, presetSpeed_, presetLbl_, presetFollow_})
+		wd->hide();
 	status_ = smallLabel("", speedBox_);
 	status_->setWordWrap(true);
 	msg_ = new QLabel(speedBox_);
@@ -263,11 +294,22 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	auto onSpeed = [this] {
 		ptLbl_->setText(QString("%1%").arg(ptSpeed_->value()));
 		zoomLbl_->setText(QString("%1%").arg(zoomSpeed_->value()));
+		if (presetFollow_->isChecked() && presetSpeed_->value() != ptSpeed_->value()) {
+			QSignalBlocker b(presetSpeed_);
+			presetSpeed_->setValue(ptSpeed_->value()); // caixa marcada: a barra Preset acompanha a P/T
+		}
+		presetLbl_->setText(QString("%1%").arg(presetSpeed_->value()));
 		if (!updating_)
 			speedApply_.start();
 	};
 	connect(ptSpeed_, &QSlider::valueChanged, this, onSpeed);
 	connect(zoomSpeed_, &QSlider::valueChanged, this, onSpeed);
+	connect(presetSpeed_, &QSlider::valueChanged, this, onSpeed);
+	connect(presetFollow_, &QCheckBox::toggled, this, [this] {
+		if (updating_)
+			return;
+		applySpeed();
+	});
 
 	// foco e imagem: quadro separado, longe das velocidades (evita clique sem querer)
 	imageBox_ = new QFrame(this);
@@ -432,6 +474,7 @@ void PtzDock::applyLayout(bool horizontal)
 	auto *camRow = new QHBoxLayout();
 	camRow->setSpacing(3);
 	camRow->addWidget(camBox_, 1);
+	camRow->addWidget(aiBtn_, 0, Qt::AlignTop);
 	camRow->addWidget(gear_, 0, Qt::AlignTop);
 	root->addLayout(camRow);
 
@@ -645,11 +688,59 @@ void PtzDock::goHome()
 void PtzDock::applySpeed()
 {
 	Settings s = PluginState::get().settings();
-	if (s.motion.panTiltSpeedPercent == ptSpeed_->value() && s.motion.zoomSpeedPercent == zoomSpeed_->value())
+	bool follow = presetFollow_->isChecked();
+	int preset = follow ? s.motion.presetSpeedPercent : presetSpeed_->value();
+	if (s.motion.panTiltSpeedPercent == ptSpeed_->value() && s.motion.zoomSpeedPercent == zoomSpeed_->value() &&
+	    s.motion.presetSpeedPercent == preset && s.motion.presetSpeedFollowsPanTilt == follow) {
+		syncPresetSpeedUi(s);
 		return;
+	}
 	s.motion.panTiltSpeedPercent = ptSpeed_->value();
 	s.motion.zoomSpeedPercent = zoomSpeed_->value();
+	s.motion.presetSpeedPercent = preset;
+	s.motion.presetSpeedFollowsPanTilt = follow;
 	PluginState::get().apply(s);
+	syncPresetSpeedUi(s);
+}
+
+// Barra Preset: com a caixa marcada fica cinza e mostra o valor da barra P/T (é ele que vale).
+void PtzDock::syncPresetSpeedUi(const Settings &s)
+{
+	bool wasUpdating = updating_;
+	updating_ = true;
+	bool follow = s.motion.presetSpeedFollowsPanTilt;
+	if (presetFollow_->isChecked() != follow)
+		presetFollow_->setChecked(follow);
+	int v = follow ? ptSpeed_->value() : s.motion.presetSpeedPercent;
+	if (!presetSpeed_->isSliderDown() && presetSpeed_->value() != v)
+		presetSpeed_->setValue(v);
+	presetSpeed_->setEnabled(!follow);
+	presetLbl_->setText(QString("%1%").arg(presetSpeed_->value()));
+	presetLbl_->setStyleSheet(follow ? "QLabel{color:palette(mid);}" : QString());
+	updating_ = wasUpdating;
+}
+
+void PtzDock::onAiClicked()
+{
+	auto &e = PluginState::get().engine();
+	auto st = e.status();
+	if (!st.featuresTested && !st.trackingAvailable) {
+		aiBtn_->setChecked(false);
+		msg_->setText("Primeiro teste os recursos da câmera: Configurações › Câmeras › Testar recursos da câmera.");
+		msgClear_.start();
+		openSettingsDialog(this);
+		return;
+	}
+	bool on = !e.trackingOn("");
+	aiBtn_->setChecked(!on); // o estado real vem do motor (refresh)
+	Engine::Ask ask = Engine::Ask::Normal;
+	if (on && e.needsLiveConfirm()) {
+		if (!askLiveConfirm(this, "Ligar o rastreamento por IA (a câmera passa a se mover sozinha)"))
+			return;
+		ask = Engine::Ask::Confirmado;
+	}
+	e.setTracking("", on, ask);
+	aiBtn_->setChecked(e.trackingOn(""));
 }
 
 void PtzDock::rebuildCameras()
@@ -679,8 +770,14 @@ void PtzDock::rebuildCameras()
 		cb.badge->setStyleSheet("QLabel{background:#d32f2f;color:white;font-weight:bold;border-radius:3px;"
 					"padding:0 3px;font-size:7pt;}");
 		cb.badge->hide();
+		cb.aiBadge = new QLabel("IA", cb.button);
+		cb.aiBadge->setToolTip("Esta câmera está com o rastreamento por IA ligado");
+		cb.aiBadge->setStyleSheet("QLabel{background:#7e57c2;color:white;font-weight:bold;border-radius:3px;"
+					  "padding:0 3px;font-size:7pt;}");
+		cb.aiBadge->hide();
 		bl->addWidget(cb.dot);
 		bl->addWidget(cb.name, 1);
+		bl->addWidget(cb.aiBadge);
 		bl->addWidget(cb.badge);
 		std::string id = cam.id;
 		connect(cb.button, &QPushButton::clicked, this, [this, id] {
@@ -724,6 +821,7 @@ void PtzDock::rebuild()
 		zoomSpeed_->setValue(s.motion.zoomSpeedPercent);
 	ptLbl_->setText(QString("%1%").arg(ptSpeed_->value()));
 	zoomLbl_->setText(QString("%1%").arg(zoomSpeed_->value()));
+	syncPresetSpeedUi(s);
 	updating_ = false;
 	if (isVisible())
 		refresh();
@@ -743,13 +841,19 @@ void PtzDock::refresh()
 	auto links = e.cameraLinks();
 	for (auto &cb : cams_) {
 		LinkState link = LinkState::Desconectado;
-		bool live = false;
+		bool live = false, tracking = false;
 		for (auto &l : links)
 			if (l.id == cb.id) {
 				link = l.link;
 				live = l.live;
+				tracking = l.tracking;
 			}
 		bool active = cb.id == st.cameraId;
+		bool ai = tracking && !active; // a ativa já mostra no botão IA
+		if (ai != cb.aiOn) {
+			cb.aiOn = ai;
+			cb.aiBadge->setVisible(ai);
+		}
 		bool showLive = live && s.liveWarning;
 		QString style = active ? "QPushButton{background:#2f6fde;border:1px solid #6d9cff;border-radius:4px;}"
 			      : showLive ? "QPushButton{border:2px solid #d32f2f;border-radius:4px;}"
@@ -794,6 +898,8 @@ void PtzDock::refresh()
 				.arg((int)(st.holdProgress * 100));
 	if (st.live && s.liveLimitSpeed)
 		line += QString("\nNo ar: velocidade limitada a %1%").arg(s.liveSpeedPercent);
+	if (st.tracking)
+		line += "\nRastreamento por IA ligado";
 	if (st.live && s.liveGuard == LiveGuard::Confirmar)
 		line += "\nNo ar: presets e Home pedem confirmação";
 	else if (st.live && s.liveGuard == LiveGuard::Bloquear)
@@ -805,6 +911,30 @@ void PtzDock::refresh()
 		warn_->setText(w);
 		warn_->setVisible(!w.isEmpty());
 	}
+	// botão IA e barra Preset: aparecem conforme o que a câmera ativa aceita (teste de recursos)
+	bool showAi = st.trackingAvailable || !st.featuresTested;
+	if (aiBtn_->isVisible() != showAi)
+		aiBtn_->setVisible(showAi);
+	if (aiBtn_->isChecked() != st.tracking)
+		aiBtn_->setChecked(st.tracking);
+	QString aiTip = st.trackingAvailable ? (st.tracking ? "Rastreamento por IA ligado: clique para desligar"
+							   : "Rastreamento por IA: clique para ligar")
+					     : "Rastreamento por IA: teste antes os recursos da câmera (Configurações › Câmeras)";
+	if (aiBtn_->toolTip() != aiTip) {
+		aiBtn_->setToolTip(aiTip);
+		aiBtn_->setStyleSheet(st.trackingAvailable
+					      ? "QToolButton{font-weight:bold;font-size:8pt;}QToolButton:checked{background:#7e57c2;"
+						"color:white;border:1px solid #b39ddb;border-radius:3px;}"
+					      : "QToolButton{font-weight:bold;font-size:8pt;color:palette(mid);border:1px dashed "
+						"palette(mid);border-radius:3px;}");
+	}
+	bool showPreset = st.presetSpeedAvailable;
+	if (presetSpeed_->isVisibleTo(this) != showPreset)
+		for (QWidget *wd : std::initializer_list<QWidget *>{presetName_, presetSpeed_, presetLbl_, presetFollow_})
+			wd->setVisible(showPreset);
+	if (showPreset && presetFollow_->isChecked() && presetSpeed_->value() != ptSpeed_->value())
+		syncPresetSpeedUi(s);
+
 	// foco automático: o estado vem do motor (o controle e os atalhos também mudam)
 	bool af = e.autoFocusOn();
 	if (afBtn_->isChecked() != af) {

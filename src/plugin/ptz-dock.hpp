@@ -18,9 +18,12 @@ class QListWidget;
 class QListWidgetItem;
 class QPushButton;
 class QSlider;
+class QCheckBox;
 class QToolButton;
 
 namespace ptz {
+
+struct Settings;
 
 // Painel principal. Muda sozinho de formato:
 //   horizontal (dock largo e baixo, na faixa de baixo do OBS) ou vertical (dock alto e estreito, na lateral).
@@ -48,6 +51,8 @@ private:
 		QLabel *dot = nullptr;
 		QLabel *name = nullptr;
 		QLabel *badge = nullptr;
+		QLabel *aiBadge = nullptr; // "IA": esta câmera está rastreando (mostrado nas câmeras que não são a ativa)
+		bool aiOn = false;
 		QString style; // último estilo aplicado (evita refazer)
 		QString dotColor;
 		bool badgeOn = false;
@@ -98,8 +103,12 @@ private:
 	QLabel *zoomInfo_ = nullptr;
 
 	QWidget *speedBox_ = nullptr;
-	QSlider *ptSpeed_ = nullptr, *zoomSpeed_ = nullptr;
-	QLabel *ptLbl_ = nullptr, *zoomLbl_ = nullptr;
+	QSlider *ptSpeed_ = nullptr, *zoomSpeed_ = nullptr, *presetSpeed_ = nullptr;
+	QLabel *ptLbl_ = nullptr, *zoomLbl_ = nullptr, *presetLbl_ = nullptr, *presetName_ = nullptr;
+	QCheckBox *presetFollow_ = nullptr;
+	QToolButton *aiBtn_ = nullptr; // rastreamento por IA da câmera ativa
+	void onAiClicked();
+	void syncPresetSpeedUi(const Settings &s);
 	QLabel *status_ = nullptr;
 	QLabel *msg_ = nullptr;
 

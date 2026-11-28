@@ -55,7 +55,7 @@ struct Hotkey {
 	obs_hotkey_id hid = OBS_INVALID_HOTKEY_ID;
 };
 
-enum { kHome = 1, kStop, kNextCam, kPrevCam, kOnePush, kAutoFocus, kVelPtMais, kVelPtMenos, kVelZoomMais, kVelZoomMenos };
+enum { kHome = 1, kStop, kNextCam, kPrevCam, kOnePush, kAutoFocus, kVelPtMais, kVelPtMenos, kVelZoomMais, kVelZoomMenos, kAiToggle, kAiOff };
 
 std::vector<Hotkey> &hotkeys()
 {
@@ -112,6 +112,13 @@ void hotkeyCb(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 	case kVelZoomMenos:
 		e.adjustSpeed(true, -10);
 		break;
+	case kAiToggle:
+		e.toggleTracking();
+		break;
+	case kAiOff:
+		if (e.trackingOn(""))
+			e.setTracking("", false);
+		break;
 	default:
 		break;
 	}
@@ -148,6 +155,8 @@ void registerHotkeys()
 	v.push_back({"ptz_studio.speed_pt_down", "PTZ Studio: Velocidade Pan/Tilt −10%", 1, kVelPtMenos});
 	v.push_back({"ptz_studio.speed_zoom_up", "PTZ Studio: Velocidade do zoom +10%", 1, kVelZoomMais});
 	v.push_back({"ptz_studio.speed_zoom_down", "PTZ Studio: Velocidade do zoom −10%", 1, kVelZoomMenos});
+	v.push_back({"ptz_studio.ai_toggle", "PTZ Studio: Rastreamento por IA (liga/desliga)", 1, kAiToggle});
+	v.push_back({"ptz_studio.ai_off", "PTZ Studio: Desligar o rastreamento por IA", 1, kAiOff});
 	static std::vector<std::string> ids, descs; // os textos precisam viver enquanto o OBS usar
 	ids.clear();
 	descs.clear();

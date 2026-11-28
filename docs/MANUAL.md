@@ -12,7 +12,7 @@ LJ510-30X-N).
 ## 1. Instalação
 
 1. Feche o OBS Studio.
-2. Execute `PTZ-Studio-OBS-Instalador-1.1.1.exe` e siga o assistente (ele pede permissão de administrador).
+2. Execute `PTZ-Studio-OBS-Instalador-1.2.0.exe` e siga o assistente (ele pede permissão de administrador).
 3. Abra o OBS. Em **Docks** (menu superior) marque **PTZ Studio** e **PTZ Presets** e arraste os dois para onde
    quiser (ver a seção 3).
 
@@ -47,6 +47,25 @@ Abra **Ferramentas > PTZ Studio – Configurações** (ou o botão ⚙ no painel
 
 Clique em **Aplicar**. A bolinha no painel fica **verde** quando a câmera responde.
 
+### Recursos da câmera (rastreamento por IA e velocidade do preset)
+
+Cada fabricante usa um comando diferente para o rastreamento por IA e para a velocidade de ida ao preset, e o
+manual da LJ510 não diz qual ela aceita. Por isso existe o botão **Testar recursos da câmera**, no quadro **Recursos
+da câmera** da aba Câmeras. Ele roda uma vez por câmera:
+
+1. Deixe a câmera **fora do ar** (o teste move a câmera; com ela no Programa, o teste não roda).
+2. Em **Preset para medir**, escolha um preset que fique **longe do Home** (a câmera vai do Home até ele duas vezes,
+   uma rápida e uma devagar, para medir a diferença).
+3. Clique em **Testar recursos da câmera** e não mexa na câmera até o fim (até 1 minuto). Para interromper, clique em
+   **Parar teste**.
+
+O teste só marca um comando quando há prova: o estado lido da própria câmera (rastreamento), o tempo de viagem medido
+(velocidade do preset) ou, sem prova automática, a sua resposta Sim/Não. Uma câmera que responde "aceito" para
+qualquer comando não engana o teste. No fim, a câmera volta para onde estava e o rastreamento fica como estava.
+
+O resultado aparece embaixo do botão e fica gravado. Também dá para escolher os comandos à mão nas listas
+**Rastreamento por IA** e **Velocidade do preset**. Recurso que a câmera não aceita não aparece no painel.
+
 ---
 
 ## 3. Os painéis
@@ -70,11 +89,15 @@ O **PTZ Studio** muda de formato sozinho conforme o lugar onde você encaixa o d
 | Botões de câmera (no topo) | Um clique escolhe a câmera que o painel, o controle e os atalhos comandam. A **azul** é a controlada agora |
 | Bolinha no botão da câmera | Verde: conectada · Amarela: conectando · Laranja: falhou uma verificação · Vermelha: sem resposta |
 | **AR** (vermelho) no botão | Essa câmera está no Programa do OBS (no ar) |
+| **IA** (ao lado do ⚙) | Rastreamento por IA da câmera controlada: um clique liga, outro desliga. **Roxo** = ligado. Apagado com borda tracejada = recursos ainda não testados (clique para abrir as Configurações). Some se a câmera não tiver rastreamento |
+| **IA** (roxo) no botão de outra câmera | Essa câmera está rastreando, mesmo sem ser a controlada agora |
 | ⚙ | Configurações |
 | 8 setas | Segure para mover; solte para parar. As diagonais movem os dois eixos |
 | Casinha (centro) | Posição inicial (Home): **segure meio segundo** (um clique rápido não faz nada) |
 | Zoom + / − | Segure para aproximar/afastar |
 | Velocidade P/T e Zoom | De 1% a 100% (fica gravada; o zoom anda mesmo em 1%, e a % vale também para os gatilhos). Também dá para mudar pelo controle (seção 4) |
+| Velocidade **Preset** | Velocidade da câmera indo para um preset (só aparece se a câmera aceitar, ver o teste de recursos) |
+| Caixa **Preset na mesma velocidade do controle** | Marcada: o preset anda na velocidade do analógico todo inclinado (barra P/T) e a barra Preset fica cinza mostrando o mesmo valor. Mudou a velocidade pelo controle no meio do culto: o próximo preset já segue |
 | Quadro **Foco**: − / + | Ajuste manual do foco (segure) |
 | Quadro **Foco**: AF / Focar | Liga/desliga o foco automático · foco de um toque (foca uma vez e mantém) |
 | Quadro **Imagem**: ☀− / ☀+ e E− / E+ | Brilho e exposição da câmera (segure para repetir) |
@@ -215,7 +238,40 @@ envios), e o painel avisa se ela não responder.
 
 ---
 
-## 7. Câmera no ar
+### Rastreamento por IA nas cenas
+
+Na mesma tabela, a coluna **Rastreamento IA** liga ou desliga o rastreamento quando a cena entra:
+
+* **Ligar**: a câmera vai ao preset da linha e, **depois de chegar**, liga o rastreamento (por exemplo, a cena
+  "Pregação" leva a câmera ao púlpito e passa a seguir o pregador). Com o Preset em **—**, liga na hora.
+* **Desligar**: desliga o rastreamento antes de ir ao preset (por exemplo, a cena "Louvor").
+
+As proteções da Prévia valem do mesmo jeito: com a câmera no ar, a ação espera ela sair do ar.
+
+---
+
+## 7. Rastreamento por IA
+
+Com o rastreamento ligado, **quem move a câmera é ela mesma**. Para não brigar com ela, o plug-in segue estas regras:
+
+1. **Setas, analógico ou zoom desligam o rastreamento** e devolvem o comando a você na hora ("Rastreamento por IA
+   desligado: você assumiu o comando"). Se o analógico estava inclinado quando você ligou o rastreamento, solte-o
+   primeiro.
+2. **Nenhuma parada automática vai para uma câmera que está rastreando** (nem ao trocar de câmera nem ao fechar o OBS):
+   ela continuaria rastreando de qualquer jeito, e a parada só atrapalharia. Para parar, desligue pelo botão **IA**
+   ou use **Parar movimentos**, que também desliga o rastreamento.
+3. **Preset e Home desligam o rastreamento antes de mover.**
+4. **Ligar com a câmera no ar pede confirmação** (a mesma regra dos presets no ar, seção 8). Desligar nunca é
+   bloqueado.
+
+Se você ligar ou desligar pelo controle remoto da câmera (F3/F4), o botão **IA** acompanha em até 2 segundos (nas
+câmeras que informam o estado).
+
+No GameSir, mapeie a função **Rastreamento por IA (liga/desliga)**.
+
+---
+
+## 8. Câmera no ar
 
 Com a **Fonte no OBS** escolhida na aba Câmeras:
 
@@ -230,18 +286,23 @@ Com a **Fonte no OBS** escolhida na aba Câmeras:
 
   Os presets automáticos de cena não pedem confirmação: eles têm a proteção própria da Prévia (seção 6).
 
+  Ligar o **rastreamento por IA** segue a mesma regra.
+* com o limite de velocidade ligado, o **preset** também vai mais devagar no ar (quando a câmera aceita a velocidade
+  do preset).
+
 **Gravar preset**: a mensagem "Preset N gravado na câmera" só aparece depois de a câmera responder. Sem conexão, o
 painel avisa que o preset **NÃO** foi gravado.
 
 ---
 
-## 8. Teclas de atalho (e Stream Deck)
+## 9. Teclas de atalho (e Stream Deck)
 
 Em **Arquivo > Configurações > Teclas de atalho**, procure por "PTZ Studio":
 
 * Pan esquerda/direita, Tilt cima/baixo, Zoom aproximar/afastar, Foco próximo/distante (segurar);
 * Home, Parar movimentos, Próxima câmera, Câmera anterior, Focar agora, Alternar foco automático;
 * Velocidade Pan/Tilt +10% / −10% e Velocidade do zoom +10% / −10%;
+* Rastreamento por IA (liga/desliga) e Desligar o rastreamento por IA;
 * Acionar preset 1 a 16.
 
 Os atalhos ficam gravados assim que você muda (não só ao fechar o OBS).
@@ -250,7 +311,7 @@ O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 
 ---
 
-## 9. Problemas comuns
+## 10. Problemas comuns
 
 | Sintoma | O que fazer |
 |---|---|
@@ -265,4 +326,8 @@ O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 | Preset recusado | O número passou do que a câmera aceita; ajuste **Maior nº de preset aceito** |
 | Aviso laranja "escolha a Fonte no OBS" | Em **Configurações > Câmeras**, escolha a fonte de vídeo da câmera (sem ela, os presets na Prévia ficam bloqueados) |
 | "Câmera no ar: repita em até 2 s" | Proteção da câmera no ar: aperte o mesmo botão de novo para confirmar (ou mude em **Cenas e ao vivo**) |
+| Botão **IA** apagado com borda tracejada | Rode **Testar recursos da câmera** (Configurações › Câmeras) |
+| Botão **IA** não aparece | O teste não encontrou um comando de rastreamento que funcione nesta câmera. Ligue pelo controle remoto da câmera (F3) |
+| Barra **Preset** não aparece | A câmera não aceitou nenhum comando de velocidade de preset: ajuste a velocidade no menu ou na página da câmera |
+| Teste de recursos: "a câmera não saiu do lugar" | O preset escolhido em **Preset para medir** está no mesmo lugar do Home: escolha outro |
 | "O painel parou de confirmar o botão apertado" | A tela do OBS travou com uma seta apertada e o movimento parou por segurança; solte e aperte de novo |

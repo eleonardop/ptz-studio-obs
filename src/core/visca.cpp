@@ -111,6 +111,72 @@ Bytes home(int address)
 	return {header(address), 0x01, 0x06, 0x04, 0xFF};
 }
 
+Bytes tracking(int address, TrackCmd cmd, bool on)
+{
+	if (cmd == TrackCmd::ViscaA3)
+		return {header(address), 0x0A, 0x11, 0xA3, uint8_t(on ? 0x01 : 0x00), 0xFF};
+	return {header(address), 0x0A, 0x11, 0x54, uint8_t(on ? 0x02 : 0x03), 0xFF};
+}
+
+Bytes trackingInquiry(int address)
+{
+	return {header(address), 0x09, 0x7E, 0x11, 0x54, 0xFF};
+}
+
+bool tryReadTracking(const Bytes &r, bool &on)
+{
+	if (r.size() != 4 || (r[0] & 0xF0) != 0x90 || r[1] != 0x50 || r[3] != 0xFF || (r[2] != 0x02 && r[2] != 0x03))
+		return false;
+	on = r[2] == 0x02;
+	return true;
+}
+
+Bytes presetSpeed(int address, PresetSpeedCmd cmd, int slot, int grade)
+{
+	uint8_t g = uint8_t(clampi(grade, 1, 0x18));
+	if (cmd == PresetSpeedCmd::Sony7E)
+		return {header(address), 0x01, 0x7E, 0x01, 0x0B, uint8_t(clampi(slot, 0, 254)), g, 0xFF};
+	return {header(address), 0x01, 0x06, 0x01, g, 0xFF};
+}
+
+Bytes panTiltPositionInquiry(int address)
+{
+	return {header(address), 0x09, 0x06, 0x12, 0xFF};
+}
+
+bool tryReadPanTiltPosition(const Bytes &r, int &pan, int &tilt)
+{
+	if (r.size() != 11 || (r[0] & 0xF0) != 0x90 || r[1] != 0x50 || r[10] != 0xFF)
+		return false;
+	for (int i = 2; i < 10; i++)
+		if (r[i] > 0x0F)
+			return false;
+	auto word = [&](int i) { return (int16_t)((r[i] << 12) | (r[i + 1] << 8) | (r[i + 2] << 4) | r[i + 3]); };
+	pan = word(2);
+	tilt = word(6);
+	return true;
+}
+
+Bytes panTiltAbsolute(int address, int pan, int tilt, int speedPan, int speedTilt)
+{
+	uint16_t p = (uint16_t)(int16_t)pan, t = (uint16_t)(int16_t)tilt;
+	return {header(address), 0x01, 0x06, 0x02, uint8_t(clampi(speedPan, 1, 0x18)), uint8_t(clampi(speedTilt, 1, 0x14)),
+		uint8_t((p >> 12) & 0xF), uint8_t((p >> 8) & 0xF), uint8_t((p >> 4) & 0xF), uint8_t(p & 0xF),
+		uint8_t((t >> 12) & 0xF), uint8_t((t >> 8) & 0xF), uint8_t((t >> 4) & 0xF), uint8_t(t & 0xF), 0xFF};
+}
+
+Bytes zoomDirect(int address, int position)
+{
+	uint16_t z = (uint16_t)clampi(position, 0, 0xFFFF);
+	return {header(address), 0x01, 0x04, 0x47, uint8_t((z >> 12) & 0xF), uint8_t((z >> 8) & 0xF),
+		uint8_t((z >> 4) & 0xF), uint8_t(z & 0xF), 0xFF};
+}
+
+Bytes bogusCommand(int address)
+{
+	return {header(address), 0x01, 0x7F, 0x6E, 0x5D, 0xFF};
+}
+
 Bytes versionInquiry(int address)
 {
 	return {header(address), 0x09, 0x00, 0x02, 0xFF};

@@ -254,11 +254,13 @@ void Controller::applyPanTilt(int pan, int tilt, double now)
 			sentTilt_ = 0;
 			lastPt_ = now;
 			ptRep_.arm();
-		} else if (ptRep_.due(now)) {
+		} else if (ptRep_.due(now) && !noAutoStops()) {
 			tx(visca::panTiltStop(a));
 		}
 		return;
 	}
+	if (tracking_ && !sentPan_ && !sentTilt_)
+		dropTracking("você assumiu o comando");
 	bool changed = pan != sentPan_ || tilt != sentTilt_;
 	double since = (now - lastPt_) * 1000.0;
 	if ((changed && since >= cam_.commandIntervalMs) || (!changed && since >= kKeepAliveMs)) {
@@ -281,11 +283,13 @@ void Controller::applyZoom(int zoom, double now)
 			sentZoom_ = 0;
 			lastZoom_ = now;
 			zoomRep_.arm();
-		} else if (zoomRep_.due(now)) {
+		} else if (zoomRep_.due(now) && !noAutoStops()) {
 			tx(visca::zoom(a, 0));
 		}
 		return;
 	}
+	if (tracking_ && !sentZoom_)
+		dropTracking("você assumiu o comando");
 	bool changed = zoom != sentZoom_;
 	double since = (now - lastZoom_) * 1000.0;
 	if ((changed && since >= cam_.commandIntervalMs) || (!changed && since >= kKeepAliveMs)) {
@@ -307,13 +311,15 @@ void Controller::applyFocus(int dir, double now)
 			focusRep_.arm();
 		else
 			focusRep_.cancel();
-	} else if (dir == 0 && focusRep_.due(now)) {
+	} else if (dir == 0 && focusRep_.due(now) && !noAutoStops()) {
 		tx(visca::focus(cam_.viscaAddress, 0));
 	}
 }
 
 void Controller::settle(double now)
 {
+	if (noAutoStops())
+		return; // a câmera está se movendo sozinha (rastreamento ou teste): parada automática atrapalharia
 	int a = cam_.viscaAddress;
 	if (ptRep_.due(now))
 		tx(visca::panTiltStop(a));
@@ -370,7 +376,7 @@ void Controller::reassertStopIfIdle(double now)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	bool mv = sentPan_ || sentTilt_ || sentZoom_ || sentFocus_;
-	if (mv || now < travelUntil_)
+	if (mv || now < travelUntil_ || noAutoStops())
 		return;
 	int a = cam_.viscaAddress;
 	tx(visca::panTiltStop(a));
@@ -508,11 +514,18 @@ void Controller::stopAllLocked(const std::string &reason)
 	travelUntil_ = -1e9;
 	pend_.reset();
 	motion_.reset();
+	sentPan_ = sentTilt_ = sentZoom_ = sentFocus_ = 0;
+	if (noAutoStops()) {
+		// rastreando: quem move é a câmera; parada automática atrapalharia (o operador desliga pelo botão IA)
+		ptRep_.cancel();
+		zoomRep_.cancel();
+		focusRep_.cancel();
+		return;
+	}
 	int a = cam_.viscaAddress;
 	tx(visca::panTiltStop(a));
 	tx(visca::zoom(a, 0));
 	tx(visca::focus(a, 0));
-	sentPan_ = sentTilt_ = sentZoom_ = sentFocus_ = 0;
 	ptRep_.arm();
 	zoomRep_.arm();
 	focusRep_.arm();
@@ -521,8 +534,10 @@ void Controller::stopAllLocked(const std::string &reason)
 void Controller::safetyStopLocked(const std::string &reason)
 {
 	stopAllLocked(reason);
-	tx(visca::panTiltStop(cam_.viscaAddress)); // repetição deliberada: UDP não garante entrega
 	requireNeutral_ = true;
+	if (noAutoStops())
+		return; // nada a parar: o operador não estava movendo e a câmera segue o rastreamento
+	tx(visca::panTiltStop(cam_.viscaAddress)); // repetição deliberada: UDP não garante entrega
 	say("Parada de segurança: " + reason);
 }
 
@@ -572,7 +587,13 @@ bool Controller::recallPreset(int slot, double now)
 		    ").");
 		return false;
 	}
+	if (tracking_)
+		dropTracking("indo ao preset");
 	stopAllLocked("antes de acionar preset");
+	bool speed = cam_.presetSpeedCmd != PresetSpeedCmd::Nenhum;
+	if (speed)
+		tx(visca::presetSpeed(cam_.viscaAddress, cam_.presetSpeedCmd, slot,
+				      presetGrade(m_, cam_, clampd(liveFactor_.load(), 0.05, 1.0))));
 	Bytes pkt = visca::presetRecall(cam_.viscaAddress, slot);
 	tx(pkt);
 	ptRep_.cancel();
@@ -583,7 +604,7 @@ bool Controller::recallPreset(int slot, double now)
 	p.packet = pkt;
 	p.name = "o preset " + std::to_string(slot);
 	p.sent = now;
-	p.acksExpected = 4; // 3 paradas + o recall
+	p.acksExpected = speed ? 5 : 4; // 3 paradas (+ velocidade) + o recall
 	pend_ = p;
 	travelUntil_ = now + kTravelGraceSeconds;
 	travelName_ = "preset " + std::to_string(slot);
@@ -593,6 +614,8 @@ bool Controller::recallPreset(int slot, double now)
 void Controller::home(double now)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (tracking_)
+		dropTracking("indo ao Home");
 	stopAllLocked("antes de ir ao Home");
 	Bytes pkt = visca::home(cam_.viscaAddress);
 	tx(pkt);
@@ -633,6 +656,43 @@ std::optional<Source> Controller::inControl() const
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	return owner_;
+}
+
+void Controller::setTracking(bool on, const Bytes &offPacket)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	trackOff_ = offPacket;
+	tracking_ = on;
+	if (on) {
+		requireNeutral_ = true; // analógico inclinado ao ligar não desliga na hora: precisa voltar ao centro antes
+		// o operador não está movendo (ou acabou de parar): nada de reforço de parada daqui em diante
+		ptRep_.cancel();
+		zoomRep_.cancel();
+		focusRep_.cancel();
+		travelUntil_ = -1e9;
+		pend_.reset();
+	}
+}
+
+// Chamado com a trava segurada, antes do primeiro comando de movimento (ou do preset/Home).
+void Controller::dropTracking(const char *why)
+{
+	if (!tracking_)
+		return;
+	if (!trackOff_.empty())
+		tx(trackOff_);
+	tracking_ = false;
+	trackDropped_ = true;
+	say(std::string("Rastreamento por IA desligado: ") + why + ".");
+}
+
+int Controller::presetGrade(const MotionSettings &m, const Camera &c, double liveFactor)
+{
+	int camMax = std::clamp(c.maxPanSpeed, 1, visca::kMaxPanSpeed);
+	double g = m.presetSpeedFollowsPanTilt ? m.pan.maxSpeed * clampd(m.panTiltSpeedPercent, 1, 100) / 100.0
+					       : camMax * clampd(m.presetSpeedPercent, 1, 100) / 100.0;
+	g *= clampd(liveFactor, 0.05, 1.0);
+	return std::clamp((int)std::lround(g), 1, camMax);
 }
 
 } // namespace ptz

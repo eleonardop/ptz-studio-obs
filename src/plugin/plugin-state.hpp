@@ -61,6 +61,8 @@ public:
 
 	// Trabalho demorado fora da tela (busca e teste de câmeras). Termina antes de o OBS fechar.
 	void runInBackground(std::function<void()> fn);
+	// Sinal de "pare" para um trabalho em segundo plano: ligado pelo botão de parar ou quando o OBS fecha.
+	std::shared_ptr<std::atomic<bool>> newCancelToken();
 
 signals:
 	void settingsChanged();
@@ -80,9 +82,11 @@ private:
 	bool started_ = false;
 	std::set<std::string> lastLive_;
 	struct PendingScene {
-		std::string scene, cameraId;
-		int slot = 0;
+		std::string scene;
+		ScenePreset action; // preset e/ou rastreamento
 	};
+	void runSceneAction(const ScenePreset &sp);
+	static std::string describeSceneAction(const ScenePreset &sp);
 	std::vector<PendingScene> pendingScenes_;
 	std::function<QString()> previewScene_;
 	QString sourceWarning_;
@@ -93,6 +97,7 @@ private:
 	};
 	std::mutex tasksMu_;
 	std::vector<Task> tasks_;
+	std::vector<std::weak_ptr<std::atomic<bool>>> cancels_;
 	// gravação em segundo plano
 	std::thread writer_;
 	std::mutex writeMu_;

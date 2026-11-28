@@ -43,6 +43,19 @@ public:
 	void setZoomFraction(double f) { zoomFraction_.store(f); }
 	double zoomFraction() const { return zoomFraction_.load(); }
 	void setLiveFactor(double f) { liveFactor_.store(f); }
+
+	// Rastreamento por IA na câmera ativa. Enquanto ligado: nenhuma parada automática vai para a câmera
+	// (ela atrapalharia o rastreamento) e o primeiro movimento do operador (setas, analógico, zoom), um
+	// preset ou o Home desliga o rastreamento antes de mover.
+	void setTracking(bool on, const Bytes &offPacket);
+	bool tracking() const { return tracking_.load(); }
+	bool takeTrackingDropped() { return trackDropped_.exchange(false); }
+	// Teste de recursos rodando nesta câmera: sem paradas automáticas (elas cortariam a viagem medida).
+	void setQuiet(bool on) { quiet_ = on; }
+
+	// Velocidade de ida ao preset (grau 1..24 da câmera): a da barra Preset ou, com a caixa marcada, a do
+	// analógico todo inclinado (barra P/T); com a câmera no ar e o limite ligado, reduzida do mesmo jeito.
+	static int presetGrade(const MotionSettings &m, const Camera &c, double liveFactor);
 	double panTiltZoomFactor() const { return zoomFactor_.load(); }
 
 	void tick(double dt, double now);
@@ -144,6 +157,12 @@ private:
 	std::atomic<double> zoomFraction_{-1};
 	std::atomic<double> zoomFactor_{1};
 	std::atomic<double> liveFactor_{1};
+	std::atomic<bool> tracking_{false};
+	std::atomic<bool> trackDropped_{false};
+	std::atomic<bool> quiet_{false};
+	bool noAutoStops() const { return tracking_.load() || quiet_.load(); }
+	Bytes trackOff_;
+	void dropTracking(const char *why);
 
 	std::atomic<int> addr_{1};
 	std::atomic<double> lastTick_{0};

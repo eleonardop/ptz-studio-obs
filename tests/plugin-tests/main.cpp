@@ -7,6 +7,7 @@
 #include "stubs.hpp"
 
 #include <QAbstractButton>
+#include <QCheckBox>
 #include <QApplication>
 #include <QDir>
 #include <QDockWidget>
@@ -47,6 +48,9 @@ struct Cam {
 	std::thread th;
 	std::atomic<bool> run{true};
 	std::atomic<int> recalls{0}, homes{0}, moves{0}, stops{0};
+	std::atomic<int> trackOns{0}, trackOffs{0}, lastGrade{-1};
+	std::atomic<bool> tracking{false};
+	std::atomic<double> lastRecallAt{0}, lastTrackOnAt{0};
 	std::atomic<int> lastPT{0}; // 1 movimento, 2 parada
 	std::mutex mu;
 	std::vector<double> stopTimes;
@@ -73,12 +77,26 @@ struct Cam {
 				if (b[1] == 0x09) {
 					if (n > 3 && b[3] == 0x47)
 						reply({0x90, 0x50, 0x01, 0x00, 0x00, 0x00, 0xFF});
+					else if (n > 4 && b[2] == 0x7E && b[3] == 0x11 && b[4] == 0x54)
+						reply({0x90, 0x50, uint8_t(tracking ? 2 : 3), 0xFF});
 					else
 						reply({0x90, 0x50, 0, 1, 5, 0x10, 0, 1, 2, 0xFF});
 					continue;
 				}
-				if (n == 7 && b[3] == 0x3F && b[4] == 0x02)
+				if (n == 6 && b[1] == 0x0A && b[2] == 0x11 && b[3] == 0x54) { // rastreamento por IA
+					tracking = b[4] == 2;
+					if (b[4] == 2) {
+						trackOns++;
+						lastTrackOnAt = monoNow();
+					} else
+						trackOffs++;
+				}
+				if (n == 6 && b[1] == 0x01 && b[2] == 0x06 && b[3] == 0x01) // velocidade do preset
+					lastGrade = b[4];
+				if (n == 7 && b[3] == 0x3F && b[4] == 0x02) {
 					recalls++;
+					lastRecallAt = monoNow();
+				}
 				if (n == 5 && b[2] == 0x06 && b[3] == 0x04)
 					homes++;
 				if (n == 9 && b[2] == 0x06 && b[3] == 0x01) {
@@ -370,6 +388,95 @@ static void testDock(Cam &cam)
 	st.engine().autoFocus(true);
 	wait(500);
 	check(af->isChecked(), "o botão AF do painel acompanha (ligado)");
+
+	std::printf("\n[L] Botão IA (rastreamento) conforme o teste de recursos\n");
+	QToolButton *ai = nullptr;
+	for (auto *b : dock->findChildren<QToolButton *>())
+		if (b->text() == "IA")
+			ai = b;
+	auto *presetFollow = dock->findChild<QCheckBox *>();
+	if (!ai || !presetFollow) {
+		check(false, "botão IA e caixa do preset encontrados");
+		return;
+	}
+	auto setCam = [&](auto f) {
+		Settings s = st.settings();
+		f(s.cameras[0]);
+		st.apply(s);
+		wait(500);
+	};
+	setCam([](Camera &c) {
+		c.featuresTested = false;
+		c.trackCmd = TrackCmd::Nenhum;
+		c.presetSpeedCmd = PresetSpeedCmd::Nenhum;
+	});
+	check(ai->isVisible() && ai->toolTip().contains("teste"), "câmera não testada: IA aparece apagado, pedindo o teste");
+	check(!presetFollow->isVisible(), "barra Preset escondida (velocidade do preset não testada)");
+	setCam([](Camera &c) { c.featuresTested = true; });
+	check(!ai->isVisible(), "testada e sem rastreamento: o botão IA some");
+	setCam([](Camera &c) {
+		c.trackCmd = TrackCmd::Visca54;
+		c.trackStatus = true;
+		c.presetSpeedCmd = PresetSpeedCmd::Visca0601;
+	});
+	check(ai->isVisible() && !ai->isChecked(), "com rastreamento: botão IA aparece desligado");
+	check(presetFollow->isVisible(), "com velocidade do preset: barra Preset e caixa aparecem");
+	int on0 = cam.trackOns;
+	QTest::mouseClick(ai, Qt::LeftButton);
+	wait(500);
+	check(cam.trackOns == on0 + 1 && ai->isChecked(), "clique: a câmera liga o rastreamento e o botão acende");
+	int off0 = cam.trackOffs;
+	QTest::mousePress(right, Qt::LeftButton);
+	wait(400);
+	QTest::mouseRelease(right, Qt::LeftButton);
+	wait(500);
+	check(cam.trackOffs == off0 + 1 && !ai->isChecked(), "seta apertada: o rastreamento desliga e o botão apaga");
+	cam.tracking = true; // controle remoto da câmera (F3)
+	wait(3000);
+	check(ai->isChecked(), "ligado pelo controle remoto: o botão acende sozinho");
+	QTest::mouseClick(ai, Qt::LeftButton);
+	wait(500);
+	check(!cam.tracking && !ai->isChecked(), "clique de novo: desliga");
+
+	std::printf("\n[M] Velocidade do preset: barra própria e \"mesma do controle\"\n");
+	{
+		Settings s = st.settings();
+		s.motion.presetSpeedPercent = 50;
+		s.motion.presetSpeedFollowsPanTilt = false;
+		s.motion.panTiltSpeedPercent = 65;
+		s.motion.pan.maxSpeed = 12;
+		st.apply(s);
+		wait(400);
+	}
+	st.engine().uiRecallPreset(2);
+	wait(300);
+	check(cam.lastGrade == 12, "barra Preset em 50%: grau 12 enviado antes do preset");
+	presetFollow->click();
+	wait(800);
+	check(st.settings().motion.presetSpeedFollowsPanTilt, "caixa marcada fica gravada");
+	st.engine().uiRecallPreset(3);
+	wait(300);
+	check(cam.lastGrade == 8, "caixa marcada: grau do analógico todo inclinado (12 × 65% = 8)");
+	presetFollow->click();
+	wait(800);
+
+	std::printf("\n[N] Cena no Programa com \"Ligar o rastreamento\" depois do preset\n");
+	{
+		Settings s = st.settings();
+		s.cameras[0].positionInquiry = false; // sem leitura de posição: espera 3 s
+		s.scenePresets.clear();
+		s.scenePresets.push_back({"Pregação", s.cameras[0].id, 4, false, 1});
+		st.apply(s);
+		wait(300);
+	}
+	on0 = cam.trackOns;
+	st.onSceneChanged(false, "Pregação", true);
+	wait(4000);
+	double gap = cam.lastTrackOnAt - cam.lastRecallAt;
+	std::printf("  rastreamento ligado %.1f s depois do preset\n", gap);
+	check(cam.trackOns == on0 + 1 && gap >= 2.5, "preset primeiro; o rastreamento liga depois de a câmera chegar");
+	st.engine().setTracking("", false);
+	wait(300);
 }
 
 int main(int argc, char **argv)

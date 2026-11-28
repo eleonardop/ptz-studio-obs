@@ -2,12 +2,15 @@
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #pragma once
 
+#include "../core/features.hpp"
 #include "../core/settings.hpp"
 
 #include <QDialog>
 #include <QTimer>
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <set>
 
 class QCheckBox;
@@ -73,6 +76,8 @@ private:
 
 	void testCamera();
 	void searchCameras();
+	void testFeatures();
+	void applyFeatureReport(const std::string &cameraId, const FeatureReport &r);
 
 	Settings s_;
 	QTabWidget *tabs_ = nullptr;
@@ -88,6 +93,13 @@ private:
 	QLabel *probeResult_ = nullptr;
 	QListWidget *found_ = nullptr;
 	QPushButton *testBtn_ = nullptr, *searchBtn_ = nullptr;
+	// recursos da câmera (rastreamento por IA e velocidade do preset)
+	QComboBox *camTrack_ = nullptr, *camPresetSpeed_ = nullptr;
+	QSpinBox *camHttpPort_ = nullptr, *featSlot_ = nullptr;
+	QPushButton *featBtn_ = nullptr;
+	QLabel *featResult_ = nullptr;
+	std::shared_ptr<std::atomic<bool>> featCancel_;
+	std::string featCamId_;
 
 	// controle
 	QCheckBox *joyEnabled_ = nullptr;

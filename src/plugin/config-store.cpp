@@ -67,6 +67,12 @@ QJsonObject settingsToJson(const Settings &s)
 		o["presetSlotMax"] = c.presetSlotMax;
 		o["healthCheck"] = c.healthCheck;
 		o["obsSource"] = qs(c.obsSource);
+		o["trackCmd"] = (int)c.trackCmd;
+		o["trackStatus"] = c.trackStatus;
+		o["httpPort"] = c.httpPort;
+		o["presetSpeedCmd"] = (int)c.presetSpeedCmd;
+		o["positionInquiry"] = c.positionInquiry;
+		o["featuresTested"] = c.featuresTested;
 		cams.append(o);
 	}
 	root["cameras"] = cams;
@@ -81,6 +87,8 @@ QJsonObject settingsToJson(const Settings &s)
 	m["lockSingleAxis"] = s.motion.lockSingleAxis;
 	m["panTiltSpeedPercent"] = s.motion.panTiltSpeedPercent;
 	m["zoomSpeedPercent"] = s.motion.zoomSpeedPercent;
+	m["presetSpeedPercent"] = s.motion.presetSpeedPercent;
+	m["presetSpeedFollowsPanTilt"] = s.motion.presetSpeedFollowsPanTilt;
 	m["reducePanTiltWithZoom"] = s.motion.reducePanTiltWithZoom;
 	m["zoomReductionMinPercent"] = s.motion.zoomReductionMinPercent;
 	root["motion"] = m;
@@ -126,6 +134,7 @@ QJsonObject settingsToJson(const Settings &s)
 		o["cameraId"] = qs(sp.cameraId);
 		o["slot"] = sp.slot;
 		o["onPreview"] = sp.onPreview;
+		o["tracking"] = sp.tracking;
 		scenes.append(o);
 	}
 	root["scenePresets"] = scenes;
@@ -156,6 +165,12 @@ Settings settingsFromJson(const QJsonObject &root)
 		c.presetSlotMax = o.value("presetSlotMax").toInt(c.presetSlotMax);
 		c.healthCheck = o.value("healthCheck").toBool(c.healthCheck);
 		c.obsSource = ss(o.value("obsSource").toString());
+		c.trackCmd = (TrackCmd)o.value("trackCmd").toInt(0);
+		c.trackStatus = o.value("trackStatus").toBool(false);
+		c.httpPort = o.value("httpPort").toInt(80);
+		c.presetSpeedCmd = (PresetSpeedCmd)o.value("presetSpeedCmd").toInt(0);
+		c.positionInquiry = o.value("positionInquiry").toBool(false);
+		c.featuresTested = o.value("featuresTested").toBool(false);
 		s.cameras.push_back(c);
 	}
 	s.activeCameraId = ss(root.value("activeCameraId").toString());
@@ -169,6 +184,8 @@ Settings settingsFromJson(const QJsonObject &root)
 	s.motion.lockSingleAxis = m.value("lockSingleAxis").toBool(false);
 	s.motion.panTiltSpeedPercent = m.value("panTiltSpeedPercent").toInt(s.motion.panTiltSpeedPercent);
 	s.motion.zoomSpeedPercent = m.value("zoomSpeedPercent").toInt(s.motion.zoomSpeedPercent);
+	s.motion.presetSpeedPercent = m.value("presetSpeedPercent").toInt(s.motion.presetSpeedPercent);
+	s.motion.presetSpeedFollowsPanTilt = m.value("presetSpeedFollowsPanTilt").toBool(false);
 	s.motion.reducePanTiltWithZoom = m.value("reducePanTiltWithZoom").toBool(s.motion.reducePanTiltWithZoom);
 	s.motion.zoomReductionMinPercent = m.value("zoomReductionMinPercent").toInt(s.motion.zoomReductionMinPercent);
 
@@ -218,6 +235,7 @@ Settings settingsFromJson(const QJsonObject &root)
 		sp.cameraId = ss(o.value("cameraId").toString());
 		sp.slot = o.value("slot").toInt(1);
 		sp.onPreview = o.value("onPreview").toBool(true);
+		sp.tracking = o.value("tracking").toInt(0);
 		if (!sp.scene.empty())
 			s.scenePresets.push_back(sp);
 	}

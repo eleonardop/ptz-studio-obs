@@ -5,6 +5,8 @@
 #include "plugin-state.hpp"
 #include "ptz-dock.hpp"
 
+#include "../core/controller.hpp"
+#include "../core/features.hpp"
 #include "../core/input.hpp"
 #include "../core/net.hpp"
 
@@ -35,6 +37,8 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 namespace ptz {
@@ -131,7 +135,13 @@ SettingsDialog::SettingsDialog(QWidget *parent) : QDialog(parent)
 
 	auto *root = new QVBoxLayout(this);
 	tabs_ = new QTabWidget(this);
-	tabs_->addTab(buildCameras(), "Câmeras");
+	{
+		auto *sc = new QScrollArea();
+		sc->setWidgetResizable(true);
+		sc->setFrameShape(QFrame::NoFrame);
+		sc->setWidget(buildCameras());
+		tabs_->addTab(sc, "Câmeras");
+	}
 	tabs_->addTab(buildController(), "Controle e mapeamento");
 	tabs_->addTab(buildMotion(), "Movimento");
 	tabs_->addTab(buildScenes(), "Cenas e ao vivo");
@@ -261,8 +271,42 @@ QWidget *SettingsDialog::buildCameras()
 	right->addWidget(useFound);
 	right->addWidget(hint("A porta 1259 é comum em câmeras PTZ genéricas como a LJ510-30X-N e a 52381 é o padrão "
 			      "do VISCA over IP. Confirme sempre com \"Descobrir porta e protocolo\"."));
+
+	// recursos que variam de fabricante: descobertos pelo teste (ou escolhidos à mão)
+	auto *fg = new QGroupBox("Recursos da câmera (rastreamento por IA e velocidade do preset)", w);
+	auto *ff = new QFormLayout(fg);
+	camTrack_ = new QComboBox(fg);
+	camTrack_->addItem("Não usar", (int)TrackCmd::Nenhum);
+	camTrack_->addItem("VISCA 81 0A 11 54 (câmeras 4K)", (int)TrackCmd::Visca54);
+	camTrack_->addItem("VISCA 81 0A 11 A3 (modelos antigos)", (int)TrackCmd::ViscaA3);
+	camTrack_->addItem("Página web da câmera (HTTP)", (int)TrackCmd::Http);
+	camHttpPort_ = spin(1, 65535, 80);
+	camPresetSpeed_ = new QComboBox(fg);
+	camPresetSpeed_->addItem("Não usar (a câmera decide)", (int)PresetSpeedCmd::Nenhum);
+	camPresetSpeed_->addItem("VISCA 81 01 06 01", (int)PresetSpeedCmd::Visca0601);
+	camPresetSpeed_->addItem("VISCA 81 01 7E 01 0B (Sony)", (int)PresetSpeedCmd::Sony7E);
+	featSlot_ = spin(-1, 254, 1);
+	featSlot_->setSpecialValueText("não medir");
+	featSlot_->setToolTip("Preset usado para medir a velocidade: escolha um que fique longe do Home");
+	ff->addRow("Rastreamento por IA:", camTrack_);
+	ff->addRow("Porta da página web:", camHttpPort_);
+	ff->addRow("Velocidade do preset:", camPresetSpeed_);
+	ff->addRow("Preset para medir:", featSlot_);
+	featBtn_ = new QPushButton("Testar recursos da câmera", fg);
+	featBtn_->setToolTip("Descobre qual comando de rastreamento e de velocidade do preset esta câmera aceita. "
+			     "A câmera se move (Home e o preset escolhido): só com ela fora do ar.");
+	ff->addRow(featBtn_);
+	featResult_ = new QLabel(fg);
+	featResult_->setWordWrap(true);
+	featResult_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	ff->addRow(featResult_);
+	ff->addRow(hint("O teste tenta os formatos conhecidos e só marca um quando há prova: o estado lido da câmera, o "
+			"tempo de viagem medido ou a sua resposta. Recurso que a câmera não aceita não aparece no painel."));
+	right->addWidget(fg);
 	right->addStretch(1);
 	h->addLayout(right, 1);
+
+	connect(featBtn_, &QPushButton::clicked, this, &SettingsDialog::testFeatures);
 
 	connect(camList_, &QListWidget::currentRowChanged, this, [this](int row) {
 		if (camIdx_ >= 0)
@@ -341,8 +385,10 @@ void SettingsDialog::loadCamera(int idx)
 	bool ok = idx >= 0 && idx < (int)s_.cameras.size();
 	for (QWidget *wd : std::initializer_list<QWidget *>{camName_, camIp_, camPort_, camTransport_, camAddr_, camMaxPan_,
 							     camMaxTilt_, camMaxZoom_, camPresetMax_, camInterval_,
-							     camHealth_, camSource_, testBtn_})
+							     camHealth_, camSource_, testBtn_, camTrack_, camHttpPort_,
+							     camPresetSpeed_, featSlot_})
 		wd->setEnabled(ok);
+	featBtn_->setEnabled(ok && !featCancel_);
 	if (!ok)
 		return;
 	const Camera &c = s_.cameras[idx];
@@ -362,6 +408,19 @@ void SettingsDialog::loadCamera(int idx)
 	camSource_->addItems(obsVideoSources());
 	camSource_->setCurrentText(qs(c.obsSource));
 	probeResult_->clear();
+	selectData(camTrack_, (int)c.trackCmd);
+	camHttpPort_->setValue(c.httpPort);
+	selectData(camPresetSpeed_, (int)c.presetSpeedCmd);
+	int firstPreset = 1;
+	for (auto &p : s_.presetNames)
+		if (p.cameraId == c.id) {
+			firstPreset = p.slot;
+			break;
+		}
+	featSlot_->setValue(firstPreset);
+	if (!featCancel_)
+		featResult_->setText(c.featuresTested ? "Recursos já testados nesta câmera."
+						      : "Recursos ainda não testados nesta câmera.");
 }
 
 void SettingsDialog::storeCamera(int idx)
@@ -381,6 +440,154 @@ void SettingsDialog::storeCamera(int idx)
 	c.commandIntervalMs = camInterval_->value();
 	c.healthCheck = camHealth_->isChecked();
 	c.obsSource = ss(camSource_->currentText().trimmed());
+	auto tc = (TrackCmd)camTrack_->currentData().toInt();
+	auto pc = (PresetSpeedCmd)camPresetSpeed_->currentData().toInt();
+	if (tc != c.trackCmd) { // escolhido à mão
+		c.trackCmd = tc;
+		c.trackStatus = tc == TrackCmd::Visca54;
+	}
+	c.presetSpeedCmd = pc;
+	c.httpPort = camHttpPort_->value();
+}
+
+// Teste de recursos: roda fora da tela (a câmera se move e pode levar até 1 minuto).
+void SettingsDialog::testFeatures()
+{
+	if (featCancel_) { // segundo clique: parar
+		featCancel_->store(true);
+		featBtn_->setEnabled(false);
+		return;
+	}
+	if (camIdx_ < 0 || camIdx_ >= (int)s_.cameras.size())
+		return;
+	storeCamera(camIdx_);
+	Camera cam = s_.cameras[camIdx_];
+	if (!parseIPv4(cam.ip)) {
+		featResult_->setText("Digite um endereço IP válido antes de testar.");
+		return;
+	}
+	LiveState ls = PluginState::get().cameraLiveState(cam.id);
+	if (ls == LiveState::NoAr) {
+		QMessageBox::warning(this, "Teste de recursos",
+				     QString("%1 está no ar. O teste move a câmera: rode com ela fora do Programa.").arg(qs(cam.name)));
+		return;
+	}
+	int slot = featSlot_->value();
+	QString moves = slot >= 0 ? QString("A câmera vai se mover (Home e preset %1) por até 1 minuto e depois volta para "
+					    "onde está.")
+					    .arg(slot)
+				  : QString("A câmera pode ligar o rastreamento por alguns segundos.");
+	QString warn = ls == LiveState::Desconhecido
+			       ? "Sem a \"Fonte no OBS\", o plug-in não sabe se esta câmera está no ar.\n\n"
+			       : QString();
+	if (QMessageBox::question(this, "Teste de recursos",
+				  warn + moves + "\n\nNão mexa na câmera durante o teste. Começar agora?") != QMessageBox::Yes)
+		return;
+
+	featCancel_ = PluginState::get().newCancelToken();
+	featCamId_ = cam.id;
+	featBtn_->setText("Parar teste");
+	featResult_->setText("Testando...");
+	QPointer<SettingsDialog> self(this);
+	auto cancel = featCancel_;
+	FeatureProbeOptions opt;
+	opt.presetSlot = slot;
+	opt.presetGradeAfter = Controller::presetGrade(s_.motion, cam, 1.0);
+	opt.cancel = cancel.get();
+	opt.progress = [self](const std::string &m) {
+		QString t = qs(m);
+		QMetaObject::invokeMethod(qApp, [self, t] {
+			if (self)
+				self->featResult_->setText(t);
+		});
+	};
+	// pergunta Sim/Não na tela sem travar a saída do OBS (a espera desiste se o teste for parado)
+	opt.ask = [self, cancel](const std::string &q) {
+		struct Box {
+			std::mutex m;
+			std::condition_variable cv;
+			bool done = false, yes = false;
+		};
+		auto box = std::make_shared<Box>();
+		QString qq = qs(q);
+		QMetaObject::invokeMethod(qApp, [self, box, qq] {
+			auto r = QMessageBox::question(self ? (QWidget *)self.data() : nullptr, "Teste de recursos", qq);
+			{
+				std::lock_guard<std::mutex> g(box->m);
+				box->yes = r == QMessageBox::Yes;
+				box->done = true;
+			}
+			box->cv.notify_all();
+		});
+		std::unique_lock<std::mutex> lk(box->m);
+		while (!box->done) {
+			if (cancel->load())
+				return false;
+			box->cv.wait_for(lk, std::chrono::milliseconds(200));
+		}
+		return box->yes;
+	};
+	std::string id = cam.id;
+	PluginState::get().engine().setProbing(id, true);
+	PluginState::get().runInBackground([self, cam, opt, id, cancel] {
+		FeatureReport r = probeFeatures(cam, opt);
+		QMetaObject::invokeMethod(qApp, [self, r, id, cancel] {
+			PluginState::get().engine().setProbing(id, false);
+			if (cancel->load() && !r.cancelled)
+				return; // OBS fechando
+			if (self) {
+				self->applyFeatureReport(id, r);
+				self->featCancel_.reset();
+				self->featBtn_->setText("Testar recursos da câmera");
+				self->featBtn_->setEnabled(true);
+			} else {
+				// janela fechada no meio do teste: grava o resultado assim mesmo
+				Settings s = PluginState::get().settings();
+				for (auto &c : s.cameras)
+					if (c.id == id && !r.cancelled && r.reachable) {
+						c.featuresTested = true;
+						c.positionInquiry = r.positionInquiry;
+						c.trackCmd = r.track;
+						c.trackStatus = r.trackStatus;
+						if (r.presetTested)
+							c.presetSpeedCmd = r.presetSpeed;
+					}
+				PluginState::get().apply(s);
+			}
+		});
+	});
+}
+
+void SettingsDialog::applyFeatureReport(const std::string &cameraId, const FeatureReport &r)
+{
+	QString txt;
+	for (auto &l : r.lines)
+		txt += (txt.isEmpty() ? "" : "\n") + qs(l);
+	featResult_->setText(txt);
+	if (r.cancelled || !r.reachable)
+		return;
+	auto upd = [&](Camera &c) {
+		c.featuresTested = true;
+		c.positionInquiry = r.positionInquiry;
+		c.trackCmd = r.track;
+		c.trackStatus = r.trackStatus;
+		if (r.presetTested)
+			c.presetSpeedCmd = r.presetSpeed;
+	};
+	for (int i = 0; i < (int)s_.cameras.size(); i++)
+		if (s_.cameras[i].id == cameraId) {
+			upd(s_.cameras[i]);
+			if (i == camIdx_) {
+				selectData(camTrack_, (int)s_.cameras[i].trackCmd);
+				selectData(camPresetSpeed_, (int)s_.cameras[i].presetSpeedCmd);
+			}
+		}
+	// vale já (o painel mostra ou esconde o botão IA e a barra Preset), sem esperar o OK
+	Settings cur = PluginState::get().settings();
+	for (auto &c : cur.cameras)
+		if (c.id == cameraId)
+			upd(c);
+	PluginState::get().apply(cur);
 }
 
 void SettingsDialog::testCamera()
@@ -864,12 +1071,13 @@ QWidget *SettingsDialog::buildScenes()
 	auto *gv = new QVBoxLayout(g);
 	scenesEnabled_ = new QCheckBox("Ao trocar de cena no OBS, mandar a câmera para o preset escolhido", g);
 	gv->addWidget(scenesEnabled_);
-	sceneTable_ = new QTableWidget(0, 4, g);
-	sceneTable_->setHorizontalHeaderLabels({"Cena", "Câmera", "Preset", "Quando"});
+	sceneTable_ = new QTableWidget(0, 5, g);
+	sceneTable_->setHorizontalHeaderLabels({"Cena", "Câmera", "Preset", "Rastreamento IA", "Quando"});
 	sceneTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
 	sceneTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
 	sceneTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
 	sceneTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+	sceneTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
 	sceneTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
 	gv->addWidget(sceneTable_, 1);
 	auto *bb = new QHBoxLayout();
@@ -881,7 +1089,8 @@ QWidget *SettingsDialog::buildScenes()
 	gv->addLayout(bb);
 	gv->addWidget(hint("\"Na Prévia\" (recomendado, Modo Estúdio): a câmera se posiciona antes de a cena "
 			   "ir ao ar. Se a câmera dessa cena já estiver no ar, o preset NÃO é enviado (para não mostrar o movimento). "
-			   "Fora do Modo Estúdio, vale a troca do Programa."));
+			   "Fora do Modo Estúdio, vale a troca do Programa. Rastreamento IA \"Ligar\": liga depois que a câmera "
+			   "chega ao preset (Preset \"—\" = só o rastreamento). Só para câmeras com o rastreamento testado."));
 	v->addWidget(g, 1);
 
 	auto *lg = new QGroupBox("Câmera no ar", w);
@@ -932,14 +1141,21 @@ void SettingsDialog::addSceneRow(const ScenePreset &sp)
 	selectData(cam, qs(sp.cameraId));
 	sceneTable_->setCellWidget(r, 1, cam);
 	auto *slot = new QSpinBox(sceneTable_);
-	slot->setRange(0, 254);
+	slot->setRange(-1, 254);
+	slot->setSpecialValueText("—");
 	slot->setValue(sp.slot);
 	sceneTable_->setCellWidget(r, 2, slot);
+	auto *track = new QComboBox(sceneTable_);
+	track->addItem("—", 0);
+	track->addItem("Ligar", 1);
+	track->addItem("Desligar", 2);
+	selectData(track, sp.tracking);
+	sceneTable_->setCellWidget(r, 3, track);
 	auto *when = new QComboBox(sceneTable_);
 	when->addItem("Na Prévia", 1);
 	when->addItem("No Programa", 0);
 	selectData(when, sp.onPreview ? 1 : 0);
-	sceneTable_->setCellWidget(r, 3, when);
+	sceneTable_->setCellWidget(r, 4, when);
 }
 
 void SettingsDialog::loadScenes()
@@ -956,14 +1172,16 @@ void SettingsDialog::storeScenes()
 		auto *scene = qobject_cast<QComboBox *>(sceneTable_->cellWidget(r, 0));
 		auto *cam = qobject_cast<QComboBox *>(sceneTable_->cellWidget(r, 1));
 		auto *slot = qobject_cast<QSpinBox *>(sceneTable_->cellWidget(r, 2));
-		auto *when = qobject_cast<QComboBox *>(sceneTable_->cellWidget(r, 3));
-		if (!scene || !cam || !slot || !when)
+		auto *track = qobject_cast<QComboBox *>(sceneTable_->cellWidget(r, 3));
+		auto *when = qobject_cast<QComboBox *>(sceneTable_->cellWidget(r, 4));
+		if (!scene || !cam || !slot || !when || !track)
 			continue;
 		ScenePreset sp;
 		sp.scene = ss(scene->currentText().trimmed());
 		sp.cameraId = ss(cam->currentData().toString());
 		sp.slot = slot->value();
 		sp.onPreview = when->currentData().toInt() == 1;
+		sp.tracking = track->currentData().toInt();
 		if (!sp.scene.empty())
 			s_.scenePresets.push_back(sp);
 	}

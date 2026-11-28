@@ -11,6 +11,7 @@
 #include <obs.h>
 #include <plugin-support.h>
 
+#include <algorithm>
 #include <set>
 
 namespace ptz {
@@ -84,6 +85,12 @@ void PluginState::shutdown()
 		if (signal_handler_t *sh = obs_get_signal_handler())
 			signal_handler_disconnect(sh, "source_rename", sourceRenameCb, this);
 		renameHooked_ = false;
+	}
+	{
+		std::lock_guard<std::mutex> g(tasksMu_);
+		for (auto &w : cancels_)
+			if (auto c = w.lock())
+				c->store(true); // teste de recursos em andamento: para logo
 	}
 	joinBackground(); // busca/teste de câmera em andamento termina antes (no máximo alguns segundos)
 	if (saveTimer_.isActive()) {
@@ -247,18 +254,19 @@ void PluginState::retryPendingScenes(const std::map<std::string, LiveState> &sta
 		return;
 	std::string cur = previewScene_ ? ss(previewScene_()) : std::string();
 	for (auto it = pendingScenes_.begin(); it != pendingScenes_.end();) {
-		auto st = states.find(it->cameraId);
+		auto st = states.find(it->action.cameraId);
 		LiveState ls = st == states.end() ? LiveState::Desconhecido : st->second;
 		if (it->scene != cur || ls == LiveState::Desconhecido) {
 			it = pendingScenes_.erase(it); // a Prévia mudou: este preset não vale mais
 			continue;
 		}
 		if (ls == LiveState::Fora) {
-			const Camera *cam = settings_.findCamera(it->cameraId);
-			engine_->recallPresetOn(it->cameraId, it->slot);
+			const Camera *cam = settings_.findCamera(it->action.cameraId);
+			runSceneAction(it->action);
 			engine_->notify("Cena \"" + it->scene + "\": " + (cam ? cam->name : std::string("câmera")) +
-					" saiu do ar; preset " + std::to_string(it->slot) + " enviado.");
-			obs_log(LOG_INFO, "cena \"%s\": preset %d (depois de a câmera sair do ar)", it->scene.c_str(), it->slot);
+					" saiu do ar; " + describeSceneAction(it->action) + " enviado.");
+			obs_log(LOG_INFO, "cena \"%s\": %s (depois de a câmera sair do ar)", it->scene.c_str(),
+				describeSceneAction(it->action).c_str());
 			it = pendingScenes_.erase(it);
 			continue;
 		}
@@ -291,29 +299,60 @@ void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool st
 				// a câmera desta cena está no ar agora: mover mostraria o movimento na transmissão
 				bool queued = false;
 				for (auto &p : pendingScenes_)
-					if (p.scene == name && p.cameraId == sp.cameraId) {
-						p.slot = sp.slot;
+					if (p.scene == name && p.action.cameraId == sp.cameraId) {
+						p.action = sp;
 						queued = true;
 					}
 				if (!queued)
-					pendingScenes_.push_back(PendingScene{name, sp.cameraId, sp.slot});
-				engine_->notify("Cena \"" + name + "\": " + camName + " está no ar; o preset " +
-						std::to_string(sp.slot) + " vai quando ela sair do ar.");
+					pendingScenes_.push_back(PendingScene{name, sp});
+				engine_->notify("Cena \"" + name + "\": " + camName + " está no ar; " + describeSceneAction(sp) +
+						" vai quando ela sair do ar.");
 				continue;
 			}
 			if (ls == LiveState::Desconhecido) {
 				// sem saber se a câmera está no ar, não arrisca mover a imagem da transmissão
-				engine_->notify("Cena \"" + name + "\": preset " + std::to_string(sp.slot) +
+				engine_->notify("Cena \"" + name + "\": " + describeSceneAction(sp) +
 						" NÃO enviado. Escolha a \"Fonte no OBS\" de " + camName +
 						" (Configurações › Câmeras) para o plug-in saber quando ela está no ar.");
-				obs_log(LOG_WARNING, "cena \"%s\": preset %d bloqueado (fonte da câmera desconhecida)", name.c_str(),
-					sp.slot);
+				obs_log(LOG_WARNING, "cena \"%s\": %s bloqueado (fonte da câmera desconhecida)", name.c_str(),
+					describeSceneAction(sp).c_str());
 				continue;
 			}
 		}
-		engine_->recallPresetOn(sp.cameraId, sp.slot);
-		obs_log(LOG_INFO, "cena \"%s\": preset %d", name.c_str(), sp.slot);
+		runSceneAction(sp);
+		obs_log(LOG_INFO, "cena \"%s\": %s", name.c_str(), describeSceneAction(sp).c_str());
 	}
+}
+
+// Preset e/ou rastreamento por IA de uma cena. "Desligar" vem antes do preset; "ligar" vem depois de a
+// câmera chegar ao preset (ou na hora, se a cena não tem preset).
+void PluginState::runSceneAction(const ScenePreset &sp)
+{
+	if (sp.tracking == 2)
+		engine_->setTracking(sp.cameraId, false, Engine::Ask::Cena);
+	if (sp.slot >= 0)
+		engine_->recallPresetOn(sp.cameraId, sp.slot, sp.tracking == 1);
+	else if (sp.tracking == 1)
+		engine_->setTracking(sp.cameraId, true, Engine::Ask::Cena);
+}
+
+std::string PluginState::describeSceneAction(const ScenePreset &sp)
+{
+	std::string t = sp.tracking == 1 ? "ligar o rastreamento" : sp.tracking == 2 ? "desligar o rastreamento" : "";
+	if (sp.slot < 0)
+		return t.empty() ? std::string("nada") : t;
+	std::string p = "o preset " + std::to_string(sp.slot);
+	return t.empty() ? p : p + " (e " + t + ")";
+}
+
+std::shared_ptr<std::atomic<bool>> PluginState::newCancelToken()
+{
+	auto t = std::make_shared<std::atomic<bool>>(false);
+	std::lock_guard<std::mutex> g(tasksMu_);
+	cancels_.erase(std::remove_if(cancels_.begin(), cancels_.end(), [](const auto &w) { return w.expired(); }),
+		       cancels_.end());
+	cancels_.push_back(t);
+	return t;
 }
 
 void PluginState::onSourceRenamed(const QString &from, const QString &to)

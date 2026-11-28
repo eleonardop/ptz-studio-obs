@@ -57,6 +57,8 @@ public:
 	void connect(const Camera &cam);
 	void disconnect();
 	void send(const Bytes &payload); // comando (thread-safe)
+	// Comando com o número de sequência usado (VISCA over IP; -1 no UDP puro), para casar as respostas.
+	long long sendCommand(const Bytes &payload) { return sendRaw(payload, PayloadType::Command); }
 	// Consulta bloqueante (não chamar na thread da tela). accept = formato esperado da resposta.
 	bool inquire(const Bytes &inquiry, int timeoutMs, Response &out,
 		     std::function<bool(const Bytes &)> accept = nullptr);
@@ -112,6 +114,11 @@ struct ProbeResult {
 	bool responded = false;
 	double ms = -1;
 };
+
+namespace http {
+// GET simples (HTTP/1.0) com tempo limite. Devolve o código HTTP (200, 404...) ou -1 sem resposta.
+int get(const std::string &ip, int port, const std::string &path, int timeoutMs, std::string *body = nullptr);
+} // namespace http
 
 namespace discovery {
 // WS-Discovery (ONVIF): IPs que responderam na rede local.

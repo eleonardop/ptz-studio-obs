@@ -1,4 +1,25 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.1.1)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.0)
+
+## Versão 1.2.0: rastreamento por IA, velocidade do preset e teste de recursos
+
+| Recurso | Como funciona | Onde está | Teste automático |
+|---|---|---|---|
+| Teste de recursos da câmera | Tenta os formatos conhecidos de rastreamento (VISCA 81 0A 11 54, 81 0A 11 A3, página web) e de velocidade do preset (81 01 06 01, 81 01 7E 01 0B). Só marca com prova: estado lido da câmera, tempo de viagem medido (Home → preset, rápido e devagar) ou resposta Sim/Não do operador. Descobre se a câmera responde "aceito" para tudo. Só roda com a câmera fora do ar; devolve a câmera e o rastreamento como estavam | `src/core/features.cpp`, aba Câmeras | `features-test` [1]–[6] |
+| Botão IA | Ao lado do ⚙; roxo = ligado; estado lido da câmera a cada 2 s (acompanha o controle remoto); etiqueta IA nas outras câmeras que rastreiam; some se a câmera não tiver rastreamento | `ptz-dock.cpp`, `engine.cpp` | `features-test` [7], `plugin-tests` [L] |
+| Regra 1 | Setas, analógico e zoom desligam o rastreamento antes do primeiro movimento | `controller.cpp` | `features-test` [7], `plugin-tests` [L] |
+| Regra 2 | Nenhuma parada automática para a câmera rastreando (reforço de parada, troca de câmera, reconexão, fechar o OBS) | `controller.cpp` | `features-test` [7], [9] |
+| Regra 3 | Preset e Home desligam o rastreamento antes de mover | `controller.cpp`, `engine.cpp` | `features-test` [7], [10] |
+| Regra 4 | Ligar com a câmera no ar pede confirmação (desligar nunca é bloqueado) | `engine.cpp` | `features-test` [8] |
+| Rastreamento por cena | Coluna "Rastreamento IA" (Ligar/Desligar); "Ligar" espera a câmera chegar ao preset (posição parada por 0,6 s ou 3 s) | `plugin-state.cpp` | `features-test` [10], `plugin-tests` [N] |
+| GameSir e atalhos | Função "Rastreamento por IA (liga/desliga)"; atalhos "liga/desliga" e "Desligar" | `input`, `plugin-main.cpp` | — |
+| Velocidade do preset | Barra Preset; caixa "Preset na mesma velocidade do controle" (grau = máximo do analógico × barra P/T); no ar com o limite ligado, reduzida igual; enviada antes de cada preset (também nas cenas) | `controller.cpp`, `ptz-dock.cpp` | `features-test` [11], `plugin-tests` [M] |
+
+Consumo medido depois das mudanças (Linux, câmera simulada): de 0,12% a 0,50% de um núcleo, igual à 1.1.1. Há uma
+thread a mais ("PTZ rastreamento"), que fica dormindo enquanto nenhuma câmera tem rastreamento configurado.
+
+**Ainda não verificado na LJ510 real:** qual formato ela aceita para o rastreamento e para a velocidade do preset, se
+ela informa o estado do rastreamento e a posição de pan/tilt, e quanto tempo leva para obedecer depois de sair do
+rastreamento. O teste de recursos foi feito justamente para descobrir isso no PC da igreja.
 
 ## Versão 1.1.1: correções da auditoria técnica da 1.1.0
 
@@ -143,6 +164,12 @@ Nenhum destes foi simulado ou dado como aprovado. Eles precisam ser feitos no PC
 | 26 | Gravar sem rede | Tirar o cabo da câmera e clicar em Gravar | "NÃO foi gravado" |
 | 27 | Soluço do Bluetooth | Mover pelo GameSir por Bluetooth longe do PC | Nenhum tranco nem "Controle desconectado" em falhas curtas |
 | 28 | Atalhos | Mudar um atalho e fechar o OBS pelo Gerenciador de Tarefas | O atalho continua lá ao abrir o OBS |
+| 29 | Teste de recursos | Com a câmera fora do ar, escolher um preset longe do Home e clicar em **Testar recursos da câmera** | O resultado diz qual comando de rastreamento e de velocidade a LJ510 aceita (ou que não aceita) |
+| 30 | Botão IA | Ligar pelo painel, pelo GameSir e pelo controle remoto da câmera (F3); desligar pelos três | A câmera segue a pessoa; o botão fica roxo e apaga junto com o controle remoto |
+| 31 | Assumir o comando | Com o rastreamento ligado, mover pelas setas e pelo analógico | O rastreamento desliga e a câmera obedece na hora (se demorar, anotar quanto) |
+| 32 | Preset com rastreamento | Com o rastreamento ligado, chamar um preset | O rastreamento desliga e a câmera vai ao preset |
+| 33 | Cena "Pregação" | Ligar a uma cena preset + "Ligar" rastreamento e colocar a cena no Programa | A câmera vai ao preset e só depois começa a seguir |
+| 34 | Velocidade do preset | Barra Preset em 20% e em 100%; depois a caixa "mesma do controle" | A ida ao preset fica mais lenta/rápida; com a caixa, acompanha a barra P/T |
 
 ## 4. Limitações conhecidas
 

@@ -39,6 +39,7 @@ const std::vector<ActionInfo> &actionCatalog()
 		{Action::VelZoomMenos, "Velocidade do zoom − (passo % no parâmetro)", true},
 		{Action::DefinirVelPanTilt, "Definir velocidade Pan/Tilt (% no parâmetro)", true},
 		{Action::DefinirVelZoom, "Definir velocidade do zoom (% no parâmetro)", true},
+		{Action::RastreamentoIA, "Rastreamento por IA (liga/desliga)", false},
 	};
 	return all;
 }
@@ -227,6 +228,22 @@ void Settings::normalize()
 		presetNames.swap(clean);
 	}
 	liveSpeedPercent = std::clamp(liveSpeedPercent, 10, 100);
+	motion.presetSpeedPercent = std::clamp(motion.presetSpeedPercent, 1, 100);
+	for (auto &c : cameras) {
+		if ((int)c.trackCmd < 0 || (int)c.trackCmd > 3)
+			c.trackCmd = TrackCmd::Nenhum;
+		if ((int)c.presetSpeedCmd < 0 || (int)c.presetSpeedCmd > 2)
+			c.presetSpeedCmd = PresetSpeedCmd::Nenhum;
+		c.httpPort = std::clamp(c.httpPort, 1, 65535);
+	}
+	for (auto &sp : scenePresets) {
+		sp.slot = std::clamp(sp.slot, -1, 254);
+		sp.tracking = std::clamp(sp.tracking, 0, 2);
+	}
+	// cena sem preset e sem rastreamento não faz nada
+	scenePresets.erase(std::remove_if(scenePresets.begin(), scenePresets.end(),
+					  [](const ScenePreset &sp) { return sp.slot < 0 && sp.tracking == 0; }),
+			   scenePresets.end());
 	if ((int)liveGuard < 0 || (int)liveGuard > 2)
 		liveGuard = LiveGuard::Confirmar;
 	holdMs = std::clamp(holdMs, 0, 3000);

@@ -29,8 +29,10 @@ static void closesock(intptr_t s)
 }
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 static constexpr intptr_t kInvalid = -1;
@@ -592,5 +594,93 @@ std::vector<ProbeResult> probeCamera(const std::string &ip, int viscaAddress, in
 }
 
 } // namespace discovery
+
+// ---------------------------------------------------------------- HTTP (página web da câmera)
+
+namespace http {
+
+using SockT = decltype(::socket(0, 0, 0));
+
+static void setNonBlocking(intptr_t fd, bool on)
+{
+#ifdef _WIN32
+	u_long v = on ? 1 : 0;
+	ioctlsocket((SOCKET)fd, FIONBIO, &v);
+#else
+	int fl = fcntl((int)fd, F_GETFL, 0);
+	fcntl((int)fd, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+#endif
+}
+
+// espera o socket ficar pronto para ler (write=false) ou escrever (write=true)
+static bool waitReady(intptr_t fd, bool write, int ms)
+{
+	fd_set set;
+	FD_ZERO(&set);
+	FD_SET((SockT)fd, &set);
+	timeval tv{ms / 1000, (ms % 1000) * 1000};
+	int r = ::select((int)fd + 1, write ? nullptr : &set, write ? &set : nullptr, nullptr, &tv);
+	return r > 0;
+}
+
+int get(const std::string &ip, int port, const std::string &path, int timeoutMs, std::string *body)
+{
+	netInit();
+	sockaddr_in sa{};
+	if (!makeAddr(ip, port, sa))
+		return -1;
+	intptr_t fd = (intptr_t)::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd == kInvalid)
+		return -1;
+	auto start = std::chrono::steady_clock::now();
+	auto left = [&] {
+		auto el = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+		return std::max(0, timeoutMs - (int)el.count());
+	};
+	setNonBlocking(fd, true);
+	::connect((SockT)fd, (sockaddr *)&sa, sizeof sa);
+	if (!waitReady(fd, true, left())) {
+		closesock(fd);
+		return -1;
+	}
+	int soerr = 0;
+	socklen_t len = sizeof soerr;
+	getsockopt((SockT)fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &len);
+	if (soerr != 0) {
+		closesock(fd);
+		return -1;
+	}
+	setNonBlocking(fd, false);
+	std::string req = "GET " + path + " HTTP/1.0\r\nHost: " + ip + "\r\nConnection: close\r\n\r\n";
+	if (::send((SockT)fd, req.data(), (int)req.size(), 0) != (int)req.size()) {
+		closesock(fd);
+		return -1;
+	}
+	std::string resp;
+	char buf[2048];
+	while (left() > 0 && resp.size() < 65536) {
+		if (!waitReady(fd, false, left()))
+			break;
+		auto n = ::recv((SockT)fd, buf, sizeof buf, 0);
+		if (n <= 0)
+			break;
+		resp.append(buf, (size_t)n);
+	}
+	closesock(fd);
+	// "HTTP/1.x 200 OK"
+	if (resp.compare(0, 5, "HTTP/") != 0)
+		return -1;
+	auto sp = resp.find(' ');
+	if (sp == std::string::npos)
+		return -1;
+	int code = std::atoi(resp.c_str() + sp + 1);
+	if (body) {
+		auto hdrEnd = resp.find("\r\n\r\n");
+		*body = hdrEnd == std::string::npos ? std::string() : resp.substr(hdrEnd + 4);
+	}
+	return code;
+}
+
+} // namespace http
 
 } // namespace ptz

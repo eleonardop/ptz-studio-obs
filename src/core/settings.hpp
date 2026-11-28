@@ -43,6 +43,7 @@ enum class Action {
 	VelZoomMenos,
 	DefinirVelPanTilt,  // parâmetro = % exata
 	DefinirVelZoom,
+	RastreamentoIA,     // liga/desliga o rastreamento por IA da câmera ativa
 	Count
 };
 
@@ -70,6 +71,15 @@ struct Camera {
 	bool healthCheck = true;
 	// Nome da fonte de vídeo desta câmera no OBS (para o aviso "no ar"). Vazio = sem aviso.
 	std::string obsSource;
+
+	// Rastreamento por IA: comando aceito pela câmera; trackStatus = ela informa se está ligado (81 09 7E 11 54 FF)
+	TrackCmd trackCmd = TrackCmd::Nenhum;
+	bool trackStatus = false;
+	int httpPort = 80; // página web da câmera (rastreamento por HTTP)
+	// Velocidade de ida ao preset: comando aceito pela câmera
+	PresetSpeedCmd presetSpeedCmd = PresetSpeedCmd::Nenhum;
+	bool positionInquiry = false; // a câmera informa a posição de pan/tilt (81 09 06 12 FF)
+	bool featuresTested = false;  // o teste de recursos já rodou nesta câmera
 };
 
 struct AxisSettings {
@@ -95,6 +105,8 @@ struct MotionSettings {
 	AxisPriority priority = AxisPriority::Nenhuma;
 	bool lockSingleAxis = false;
 	int panTiltSpeedPercent = 65; // 1..100
+	int presetSpeedPercent = 50;  // 1..100: velocidade de ida ao preset (se a câmera aceitar)
+	bool presetSpeedFollowsPanTilt = false; // preset na mesma velocidade do controle (analógico todo inclinado)
 	int zoomSpeedPercent = 60;    // 1..100 (todo comando de zoom: tela, botões, gatilhos e atalhos)
 	bool reducePanTiltWithZoom = true;
 	int zoomReductionMinPercent = 25; // 5..100
@@ -141,8 +153,9 @@ struct Binding {
 struct ScenePreset {
 	std::string scene;    // nome da cena no OBS
 	std::string cameraId; // câmera
-	int slot = 1;         // preset
+	int slot = 1;         // preset (-1 = nenhum: só o rastreamento)
 	bool onPreview = true; // verdadeiro: ao entrar na Prévia (Modo Estúdio). Falso: ao entrar no Programa
+	int tracking = 0;      // rastreamento por IA: 0 = não mexe, 1 = ligar (depois do preset), 2 = desligar
 };
 
 // Um preset da lista de uma câmera (o nome pode ficar vazio: aparece como "Preset N").

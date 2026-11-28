@@ -135,6 +135,7 @@ void Engine::start(const Settings &s, void *nativeWindow)
 	loopThread_ = std::thread([this] { loop(); });
 	guardianThread_ = std::thread([this] { guardianLoop(); });
 	workerThread_ = std::thread([this] { workerLoop(); });
+	trackThread_ = std::thread([this] { trackLoop(); });
 }
 
 void Engine::stop()
@@ -154,6 +155,12 @@ void Engine::stop()
 		guardianThread_.join();
 	if (workerThread_.joinable())
 		workerThread_.join();
+	{
+		std::lock_guard<std::mutex> g(trackMu_);
+	}
+	trackCv_.notify_all();
+	if (trackThread_.joinable())
+		trackThread_.join();
 	// paradas finais (o UDP não garante entrega)
 	ctl_->stopAll("encerrando");
 	std::map<std::string, std::shared_ptr<ViscaClient>> old;
@@ -243,7 +250,23 @@ void Engine::applySettings(const Settings &in)
 	ctl_->setMotion(ns->motion);
 	if (auto cam = ns->activeCamera())
 		ctl_->setCamera(*cam);
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		for (auto it = trackOn_.begin(); it != trackOn_.end();) {
+			const Camera *c = ns->findCamera(it->first);
+			if (!c || c->trackCmd == TrackCmd::Nenhum)
+				it = trackOn_.erase(it);
+			else
+				++it;
+		}
+	}
+	syncControllerTracking();
 	wakeLoop();
+	{
+		std::lock_guard<std::mutex> g(trackMu_);
+		trackWake_ = true;
+	}
+	trackCv_.notify_all();
 	if (oldActive != activeId_ || activeChangedLink) {
 		brightness_ = -1;
 		expCompOn_ = false;
@@ -305,6 +328,8 @@ std::vector<CameraLink> Engine::cameraLinks() const
 		if (it != clients_.end())
 			l.link = it->second->state();
 		l.live = live_.count(c.id) > 0;
+		auto t = trackOn_.find(c.id);
+		l.tracking = t != trackOn_.end() && t->second;
 		out.push_back(l);
 	}
 	return out;
@@ -438,6 +463,8 @@ bool Engine::uiHome(Ask ask)
 
 void Engine::uiStop()
 {
+	if (ctl_->tracking())
+		setTracking("", false); // "Parar" para tudo, inclusive o rastreamento
 	uiDx_ = uiDy_ = uiZoom_ = uiFocus_ = 0;
 	ctl_->stopAll("parar");
 	wakeLoop();
@@ -512,7 +539,7 @@ void Engine::setHotkeyHold(HotkeyHold h, bool pressed)
 	wakeLoop();
 }
 
-void Engine::recallPresetOn(const std::string &cameraId, int slot)
+void Engine::recallPresetOn(const std::string &cameraId, int slot, bool trackAfter)
 {
 	std::shared_ptr<ViscaClient> c;
 	std::string active;
@@ -526,17 +553,45 @@ void Engine::recallPresetOn(const std::string &cameraId, int slot)
 		if (auto cam = settings_->findCamera(cameraId))
 			addr = cam->viscaAddress;
 	}
-	if (cameraId == active || cameraId.empty()) {
-		uiRecallPreset(slot, Ask::Cena); // presets de cena têm a proteção própria (Prévia x Programa)
+	std::string id = cameraId.empty() ? active : cameraId;
+	auto scheduleTrack = [&] {
+		if (!trackAfter)
+			return;
+		{
+			std::lock_guard<std::mutex> g(trackMu_);
+			TrackAfter t;
+			t.start = t.lastChange = monoNow();
+			trackAfter_[id] = t;
+			trackWake_ = true;
+		}
+		trackCv_.notify_all();
+	};
+	if (id == active) {
+		// presets de cena têm a proteção própria (Prévia x Programa)
+		if (uiRecallPreset(slot, Ask::Cena))
+			scheduleTrack();
 		return;
 	}
-	std::string name;
-	if (auto s = settings(); auto cam = s->findCamera(cameraId))
-		name = cam->name;
+	auto s = settings();
+	const Camera *cam = s->findCamera(id);
+	std::string name = cam ? cam->name : std::string("Câmera");
 	if (!c || c->state() != LinkState::Conectado) {
 		post(name + " sem conexão: o preset " + std::to_string(slot) + " da cena não foi enviado.");
 		return;
 	}
+	// rastreando: desliga antes de mover (o preset não teria efeito com o rastreamento ligado)
+	if (cam && trackingOn(id))
+		setTracking(id, false, Ask::Cena);
+	if (cam && cam->presetSpeedCmd != PresetSpeedCmd::Nenhum) {
+		bool live;
+		{
+			std::lock_guard<std::mutex> g(mu_);
+			live = live_.count(id) > 0;
+		}
+		double lf = live && s->liveLimitSpeed ? s->liveSpeedPercent / 100.0 : 1.0;
+		c->send(visca::presetSpeed(addr, cam->presetSpeedCmd, slot, Controller::presetGrade(s->motion, *cam, lf)));
+	}
+	scheduleTrack();
 	Bytes pkt = visca::presetRecall(addr, slot);
 	{
 		std::lock_guard<std::mutex> g(bgMu_);
@@ -677,6 +732,9 @@ void Engine::handleAction(Action a, int prm)
 		if (prm > 0)
 			adjustSpeed(true, 0, prm);
 		break;
+	case Action::RastreamentoIA:
+		toggleTracking();
+		break;
 	default:
 		break;
 	}
@@ -697,6 +755,13 @@ EngineStatus Engine::status() const
 		if (it != clients_.end())
 			c = it->second;
 		st.live = live_.count(activeId_) > 0;
+		if (auto cam = settings_->findCamera(activeId_)) {
+			st.trackingAvailable = cam->trackCmd != TrackCmd::Nenhum;
+			st.presetSpeedAvailable = cam->presetSpeedCmd != PresetSpeedCmd::Nenhum;
+			st.featuresTested = cam->featuresTested;
+		}
+		auto t = trackOn_.find(activeId_);
+		st.tracking = t != trackOn_.end() && t->second;
 	}
 	if (c) {
 		st.link = c->state();
@@ -944,6 +1009,23 @@ void Engine::loop()
 		ctl_->setLiveFactor(live && s->liveLimitSpeed ? s->liveSpeedPercent / 100.0 : 1.0);
 
 		ctl_->tick(dt, now);
+		if (ctl_->takeTrackingDropped()) {
+			// o operador assumiu (ou foi a um preset): o controlador já mandou o "desligar" por VISCA
+			std::string id;
+			{
+				std::lock_guard<std::mutex> g(mu_);
+				id = activeId_;
+				trackOn_[id] = false;
+				trackCmdAt_[id] = now;
+			}
+			if (auto cam = s->findCamera(id); cam && cam->trackCmd == TrackCmd::Http) {
+				{
+					std::lock_guard<std::mutex> g(trackMu_);
+					httpJobs_.push_back({cam->ip, "/cgi-bin/ptzctrl.cgi?post_aimode&Off", cam->name, cam->httpPort});
+				}
+				trackCv_.notify_all();
+			}
+		}
 
 		// leitura do zoom só quando faz diferença: enquanto o zoom anda e ao começar um movimento
 		bool zoomNow = ctl_->sentZoom() != 0;
@@ -1057,6 +1139,255 @@ void Engine::workerLoop()
 			ctl_->setZoomFraction(std::max(0.0, std::min(1.0, pos / (double)mx)));
 		} else if (++zoomFails_ >= 3) {
 			ctl_->setZoomFraction(-1);
+		}
+	}
+}
+
+// ---------------------------------------------------------------- rastreamento por IA
+
+Bytes Engine::trackOffPacket(const Camera &cam) const
+{
+	if (cam.trackCmd == TrackCmd::Visca54 || cam.trackCmd == TrackCmd::ViscaA3)
+		return visca::tracking(cam.viscaAddress, cam.trackCmd, false);
+	return {}; // HTTP: o "desligar" vai pela thread do rastreamento
+}
+
+// O controlador segue a câmera ativa: diz a ele se ela está rastreando (e como desligar).
+void Engine::syncControllerTracking()
+{
+	auto s = settings();
+	std::string id, probing;
+	bool on = false;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		id = activeId_;
+		auto t = trackOn_.find(id);
+		on = t != trackOn_.end() && t->second;
+		probing = probing_;
+	}
+	const Camera *cam = s->findCamera(id);
+	bool wasOn = ctl_->tracking();
+	if (on != wasOn || on)
+		ctl_->setTracking(on && cam, cam ? trackOffPacket(*cam) : Bytes{});
+	ctl_->setQuiet(!probing.empty() && probing == id);
+}
+
+bool Engine::trackingOn(const std::string &cameraId) const
+{
+	std::lock_guard<std::mutex> g(mu_);
+	auto t = trackOn_.find(cameraId.empty() ? activeId_ : cameraId);
+	return t != trackOn_.end() && t->second;
+}
+
+bool Engine::toggleTracking(Ask ask)
+{
+	return setTracking("", !trackingOn(""), ask);
+}
+
+bool Engine::setTracking(const std::string &cameraId, bool on, Ask ask)
+{
+	auto s = settings();
+	std::string id, active;
+	std::shared_ptr<ViscaClient> c;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		active = activeId_;
+		id = cameraId.empty() ? activeId_ : cameraId;
+		auto it = clients_.find(id);
+		if (it != clients_.end())
+			c = it->second;
+	}
+	const Camera *cam = s->findCamera(id);
+	if (!cam)
+		return false;
+	if (cam->trackCmd == TrackCmd::Nenhum) {
+		post(cam->name + ": rastreamento por IA não configurado (Configurações › Câmeras › Testar recursos da câmera).");
+		return false;
+	}
+	bool isActive = id == active;
+	if (on && isActive && !passLiveGuard("ia", "ligar o rastreamento", ask))
+		return false;
+	if (cam->trackCmd != TrackCmd::Http && (!c || c->state() != LinkState::Conectado)) {
+		post(cam->name + " sem conexão: o rastreamento não foi " + (on ? "ligado." : "desligado."));
+		return false;
+	}
+	if (on && isActive) {
+		// o operador estava movendo: para antes (a câmera passa a se mover sozinha). Parada só se houver movimento.
+		if (ctl_->sentPan() || ctl_->sentTilt() || ctl_->sentZoom())
+			ctl_->stopAll("rastreamento");
+		uiDx_ = uiDy_ = uiZoom_ = uiFocus_ = 0;
+	}
+	if (cam->trackCmd == TrackCmd::Http) {
+		{
+			std::lock_guard<std::mutex> g(trackMu_);
+			httpJobs_.push_back({cam->ip, on ? "/cgi-bin/ptzctrl.cgi?post_aimode&Single_Track"
+						       : "/cgi-bin/ptzctrl.cgi?post_aimode&Off",
+					     cam->name, cam->httpPort});
+		}
+		trackCv_.notify_all();
+	} else {
+		c->send(visca::tracking(cam->viscaAddress, cam->trackCmd, on));
+	}
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		trackOn_[id] = on;
+		trackCmdAt_[id] = monoNow();
+	}
+	if (!on) {
+		std::lock_guard<std::mutex> g(trackMu_);
+		trackAfter_.erase(id);
+	}
+	if (isActive)
+		ctl_->setTracking(on, trackOffPacket(*cam));
+	wakeLoop();
+	post(std::string("Rastreamento por IA ") + (on ? "ligado" : "desligado") + (isActive ? "" : " (" + cam->name + ")") +
+	     (on && isActive ? ". Mexer nas setas ou no controle desliga." : "."));
+	return true;
+}
+
+void Engine::setProbing(const std::string &cameraId, bool on)
+{
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		probing_ = on ? cameraId : std::string();
+	}
+	syncControllerTracking();
+}
+
+// Thread "PTZ rastreamento": dorme enquanto nenhuma câmera tem rastreamento configurado.
+//  - lê o estado (81 09 7E 11 54 FF) a cada 2 s: o botão IA acompanha o controle remoto da câmera;
+//  - comandos pela página web (podem demorar: fora do ciclo de controle);
+//  - "ligar depois do preset" (cenas): espera a câmera parar (posição igual por 0,6 s) ou 3 s.
+void Engine::trackLoop()
+{
+	perf::ThreadScope ts("PTZ rastreamento");
+	double nextPoll = 0;
+	while (running_) {
+		auto s = settings();
+		bool anyStatus = false;
+		for (auto &c : s->cameras)
+			if (c.trackCmd == TrackCmd::Visca54 && c.trackStatus)
+				anyStatus = true;
+		std::deque<HttpJob> jobs;
+		std::map<std::string, TrackAfter> afters;
+		{
+			std::unique_lock<std::mutex> lk(trackMu_);
+			double now = monoNow();
+			double wait = anyStatus ? std::max(0.0, nextPoll - now) : 3600.0;
+			if (!trackAfter_.empty())
+				wait = std::min(wait, 0.25);
+			if (httpJobs_.empty() && !trackWake_ && wait > 0)
+				trackCv_.wait_for(lk, std::chrono::microseconds((long long)(wait * 1e6)),
+						  [&] { return !running_ || !httpJobs_.empty() || trackWake_; });
+			trackWake_ = false;
+			jobs.swap(httpJobs_);
+			afters = trackAfter_;
+		}
+		if (!running_)
+			break;
+		for (auto &j : jobs) {
+			int code = http::get(j.ip, j.port, j.path, 2000);
+			if (code != 200)
+				post(j.camName + ": a página da câmera não respondeu ao comando do rastreamento.");
+		}
+		double now = monoNow();
+		// ligar o rastreamento quando a câmera chegar ao preset da cena
+		for (auto &kv : afters) {
+			const Camera *cam = s->findCamera(kv.first);
+			std::shared_ptr<ViscaClient> c;
+			{
+				std::lock_guard<std::mutex> g(mu_);
+				auto it = clients_.find(kv.first);
+				if (it != clients_.end())
+					c = it->second;
+			}
+			bool done = !cam || !c;
+			bool fire = false;
+			TrackAfter t = kv.second;
+			if (!done && cam->positionInquiry && c->state() == LinkState::Conectado) {
+				Response r;
+				int p = 0, q = 0;
+				auto acc = [](const Bytes &b) {
+					int x, y;
+					return visca::tryReadPanTiltPosition(b, x, y);
+				};
+				if (c->inquire(visca::panTiltPositionInquiry(cam->viscaAddress), 500, r, acc) &&
+				    visca::tryReadPanTiltPosition(r.payload, p, q)) {
+					now = monoNow();
+					if (!t.havePos || p != t.pan || q != t.tilt) {
+						t.havePos = true;
+						t.pan = p;
+						t.tilt = q;
+						t.lastChange = now;
+					} else if (now - t.lastChange >= 0.6 && now - t.start >= 0.5) {
+						fire = true;
+					}
+				}
+				if (now - t.start > 12)
+					fire = true;
+			} else if (!done) {
+				fire = now - t.start >= 3.0;
+			}
+			{
+				std::lock_guard<std::mutex> g(trackMu_);
+				auto it = trackAfter_.find(kv.first);
+				if (it == trackAfter_.end())
+					continue; // cancelado (rastreamento desligado, outro preset)
+				if (done || fire)
+					trackAfter_.erase(it);
+				else
+					it->second = t;
+			}
+			if (fire)
+				setTracking(kv.first, true, Ask::Cena);
+		}
+		// estado lido da câmera (controle remoto F3/F4, página da câmera)
+		now = monoNow();
+		if (anyStatus && now >= nextPoll) {
+			nextPoll = now + 2.0;
+			for (auto &cam : s->cameras) {
+				if (cam.trackCmd != TrackCmd::Visca54 || !cam.trackStatus)
+					continue;
+				std::shared_ptr<ViscaClient> c;
+				double cmdAt = 0;
+				{
+					std::lock_guard<std::mutex> g(mu_);
+					auto it = clients_.find(cam.id);
+					if (it != clients_.end())
+						c = it->second;
+					auto ct = trackCmdAt_.find(cam.id);
+					if (ct != trackCmdAt_.end())
+						cmdAt = ct->second;
+				}
+				if (!c || c->state() != LinkState::Conectado || monoNow() - cmdAt < 1.5)
+					continue;
+				Response r;
+				bool on = false;
+				auto acc = [](const Bytes &b) {
+					bool x;
+					return visca::tryReadTracking(b, x);
+				};
+				if (!c->inquire(visca::trackingInquiry(cam.viscaAddress), 600, r, acc) ||
+				    !visca::tryReadTracking(r.payload, on))
+					continue;
+				bool changed = false, isActive = false;
+				{
+					std::lock_guard<std::mutex> g(mu_);
+					auto ct = trackCmdAt_.find(cam.id);
+					if (ct != trackCmdAt_.end() && monoNow() - ct->second < 1.5)
+						continue; // um comando nosso saiu enquanto a pergunta estava no ar
+					bool was = trackOn_.count(cam.id) && trackOn_[cam.id];
+					changed = was != on;
+					trackOn_[cam.id] = on;
+					isActive = cam.id == activeId_;
+				}
+				if (changed) {
+					if (isActive)
+						ctl_->setTracking(on, trackOffPacket(cam));
+					post("Rastreamento por IA " + std::string(on ? "ligado" : "desligado") + " na " + cam.name +
+					     " (pelo controle remoto ou pela câmera).");
+				}
+			}
 		}
 	}
 }

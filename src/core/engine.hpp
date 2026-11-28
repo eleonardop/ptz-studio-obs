@@ -35,6 +35,10 @@ struct EngineStatus {
 	double panTiltZoomFactor = 1;
 	bool live = false;
 	double rttMs = -1;
+	bool tracking = false;             // rastreamento por IA ligado na câmera ativa
+	bool trackingAvailable = false;    // a câmera ativa tem um comando de rastreamento que funciona
+	bool presetSpeedAvailable = false; // a câmera ativa aceita velocidade de ida ao preset
+	bool featuresTested = false;       // o teste de recursos já rodou na câmera ativa
 };
 
 // Estado de cada câmera para os botões de câmera do painel
@@ -42,6 +46,7 @@ struct CameraLink {
 	std::string id;
 	LinkState link = LinkState::Desconectado;
 	bool live = false;
+	bool tracking = false;
 };
 
 struct InputView {
@@ -90,6 +95,14 @@ public:
 	bool activeLive() const;
 	void autoFocus(bool on);
 	bool autoFocusOn() const { return autoFocusOn_.load(); }
+
+	// Rastreamento por IA. cameraId vazio = câmera ativa. Ligar a câmera que está no ar passa pela proteção do ar
+	// (Ask::Cena = cena automática, com a proteção própria). Desligar nunca é bloqueado.
+	bool setTracking(const std::string &cameraId, bool on, Ask ask = Ask::Normal);
+	bool toggleTracking(Ask ask = Ask::Normal);
+	bool trackingOn(const std::string &cameraId) const;
+	// Teste de recursos rodando nesta câmera: o motor não manda paradas automáticas para ela.
+	void setProbing(const std::string &cameraId, bool on);
 	void focusOnePush();
 	void imageStep(bool brightness, int dir); // um passo (botão da tela)
 	void setActiveCamera(const std::string &id);
@@ -99,7 +112,8 @@ public:
 
 	// OBS
 	void setHotkeyHold(HotkeyHold h, bool pressed);
-	void recallPresetOn(const std::string &cameraId, int slot); // cenas: qualquer câmera
+	// trackAfter: liga o rastreamento por IA quando a câmera chegar ao preset (cenas)
+	void recallPresetOn(const std::string &cameraId, int slot, bool trackAfter = false); // cenas: qualquer câmera
 	void setLiveCameras(const std::set<std::string> &ids);
 
 	EngineStatus status() const;
@@ -124,6 +138,9 @@ private:
 	void post(const std::string &m);
 	bool passLiveGuard(const std::string &key, const std::string &what, Ask ask);
 	void onBackgroundResponse(const std::string &id, const Response &r);
+	void trackLoop();
+	Bytes trackOffPacket(const Camera &cam) const;
+	void syncControllerTracking();
 	void serviceBackground(double now);
 	bool backgroundPending();
 	std::shared_ptr<ViscaClient> activeClient();
@@ -174,6 +191,27 @@ private:
 	std::map<std::string, BgRecall> bg_;
 	std::set<std::string> ackCams_; // câmeras que já mandaram ACK (sabem confirmar)
 	std::atomic<bool> bgBusy_{false};
+
+	// rastreamento por IA (sob mu_)
+	std::map<std::string, bool> trackOn_;
+	std::map<std::string, double> trackCmdAt_; // último comando nosso (a leitura do estado espera um pouco)
+	std::string probing_;
+	// thread "PTZ rastreamento": leitura do estado, comandos pela página web e "ligar depois do preset"
+	std::thread trackThread_;
+	std::mutex trackMu_;
+	std::condition_variable trackCv_;
+	bool trackWake_ = false; // configuração mudou ou "ligar depois do preset" pedido (sob trackMu_)
+	struct HttpJob {
+		std::string ip, path, camName;
+		int port = 80;
+	};
+	std::deque<HttpJob> httpJobs_;
+	struct TrackAfter {
+		double start = 0, lastChange = 0;
+		int pan = 0, tilt = 0;
+		bool havePos = false;
+	};
+	std::map<std::string, TrackAfter> trackAfter_;
 
 	// O ciclo de controle dorme até o próximo passo OU até ser acordado por um comando (tela, atalho, preset).
 	std::mutex wakeMu_;
