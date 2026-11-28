@@ -31,6 +31,8 @@ public:
 	bool sendTo(const Bytes &data, const std::string &ip, int port);
 	// Espera até timeoutMs por um datagrama. Devolve falso no tempo esgotado ou erro.
 	bool receive(Bytes &out, int timeoutMs, std::string *fromIp = nullptr);
+	// 1 = recebeu, 0 = tempo esgotado, -1 = erro (quem chama deve esperar antes de tentar de novo)
+	int receiveEx(Bytes &out, int timeoutMs, std::string *fromIp = nullptr);
 	void close();
 	bool isOpen() const;
 
@@ -63,6 +65,8 @@ public:
 	std::string detail() const;
 	double lastRoundTripMs() const { return rtt_.load(); }
 	std::string cameraId() const;
+	// Intervalo do monitor de conexão: 3 s na câmera ativa, mais espaçado nas outras.
+	void setHealthInterval(int ms) { healthIntervalMs_ = ms; }
 
 private:
 	void recvLoop(std::shared_ptr<UdpSocket> sock, int gen);
@@ -84,6 +88,7 @@ private:
 	std::atomic<double> rtt_{-1};
 	std::atomic<double> lastRx_{0};
 	std::atomic<int> failures_{0};
+	std::atomic<int> healthIntervalMs_{3000};
 	ResponseHandler onResponse_;
 	StateHandler onState_;
 

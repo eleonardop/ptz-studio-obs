@@ -225,6 +225,36 @@ TEST(watchdog_para_sem_entrada)
 	CHECK(r.c.sentPan() == 0);
 }
 
+TEST(guardiao_para_se_o_ciclo_travar)
+{
+	Rig r;
+	r.run(1, 0, 0, 20);
+	CHECK(r.c.sentPan() > 0);
+	r.sent.clear();
+	// o ciclo "travou": nenhum tick há 1 s
+	bool tripped = r.c.guardianCheck(monoNow() + 1.0, 500);
+	CHECK(tripped);
+	CHECK(r.countStops() >= 2); // parada enviada fora do ciclo, repetida
+	// ciclo saudável: não dispara
+	Rig ok;
+	ok.run(1, 0, 0, 5);
+	CHECK(!ok.c.guardianCheck(monoNow(), 500));
+}
+
+TEST(ciclo_rapido_so_quando_necessario)
+{
+	Rig r;
+	CHECK(!r.c.needsFastTick()); // parado e sem reforço pendente
+	r.run(1, 0, 0, 10);
+	CHECK(r.c.needsFastTick()); // movendo
+	r.run(0, 0, 0, 1);
+	CHECK(r.c.needsFastTick()); // reforço da parada em andamento
+	r.run(0, 0, 0, 500);        // 8 s depois
+	CHECK(!r.c.needsFastTick());
+	r.c.recallPreset(2, r.t);
+	CHECK(r.c.needsFastTick()); // esperando confirmação do preset
+}
+
 TEST(velocidade_menor_no_ar_e_com_zoom)
 {
 	Rig a;

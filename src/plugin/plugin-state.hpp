@@ -9,7 +9,13 @@
 #include <QString>
 #include <QTimer>
 
+#include <QByteArray>
+
 #include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
 
 namespace ptz {
 
@@ -32,6 +38,7 @@ public:
 
 	// Chamados pelos eventos do OBS
 	void onSceneChanged(bool preview, const QString &sceneName, bool studioMode);
+	void refreshLive();
 
 signals:
 	void settingsChanged();
@@ -47,6 +54,13 @@ private:
 	QTimer saveTimer_;
 	QTimer pollTimer_;
 	bool started_ = false;
+	std::set<std::string> lastLive_;
+	// gravação em segundo plano
+	std::thread writer_;
+	std::mutex writeMu_;
+	QByteArray pending_;
+	bool hasPending_ = false;
+	bool writerBusy_ = false;
 };
 
 } // namespace ptz

@@ -574,6 +574,13 @@ void Controller::home(double now)
 	travelName_ = "Home";
 }
 
+bool Controller::needsFastTick() const
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	return sentPan_ || sentTilt_ || sentZoom_ || sentFocus_ || ptRep_.step < kStopSteps ||
+	       zoomRep_.step < kStopSteps || focusRep_.step < kStopSteps || pend_.has_value();
+}
+
 bool Controller::waitingNeutral() const
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);

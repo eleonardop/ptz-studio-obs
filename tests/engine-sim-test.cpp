@@ -4,7 +4,10 @@
 #include "../src/core/engine.hpp"
 #include "../src/core/net.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <ctime>
+#include <functional>
 #include <chrono>
 #include <cstdio>
 #include <mutex>
@@ -30,6 +33,7 @@ struct FakeCamera {
 	std::atomic<bool> run{true};
 	std::mutex mu;
 	std::vector<Bytes> rx;
+	std::vector<double> rxAt;
 	int port;
 
 	explicit FakeCamera(int p) : port(p)
@@ -55,6 +59,7 @@ struct FakeCamera {
 			{
 				std::lock_guard<std::mutex> g(mu);
 				rx.push_back(b);
+				rxAt.push_back(monoNow());
 			}
 			if (b.size() >= 3 && b[1] == 0x09) { // consulta
 				if (b[2] == 0x04 && b[3] == 0x47)
@@ -82,6 +87,16 @@ struct FakeCamera {
 	{
 		std::lock_guard<std::mutex> g(mu);
 		rx.clear();
+		rxAt.clear();
+	}
+	// tempo (ms) entre t0 e o primeiro pacote que satisfaz f; -1 se não chegou
+	double msUntil(double t0, std::function<bool(const Bytes &)> f)
+	{
+		std::lock_guard<std::mutex> g(mu);
+		for (size_t i = 0; i < rx.size(); i++)
+			if (rxAt[i] >= t0 && f(rx[i]))
+				return (rxAt[i] - t0) * 1000.0;
+		return -1;
 	}
 	int lastPeerPort = 0;
 };
@@ -174,7 +189,52 @@ int main()
 	std::this_thread::sleep_for(200ms);
 	CHECK(cam.count([](const Bytes &b) { return b.size() == 7 && b[3] == 0x3F && b[4] == 0x02 && b[5] == 5; }) == 1);
 
+	// ---- o ciclo adaptativo não pode atrasar a partida nem a parada ----
+	std::printf("Resposta com o ciclo em repouso (sem controle, ciclo dormindo):\n");
+	std::this_thread::sleep_for(7s); // passa do reforço da parada: ciclo no modo mais lento
+	double worstStart = 0, worstStop = 0;
+	for (int i = 0; i < 5; i++) {
+		cam.clear();
+		double t0 = monoNow();
+		e.setUiArrow(-1, 0);
+		std::this_thread::sleep_for(300ms);
+		double ms = cam.msUntil(t0, [](const Bytes &b) { return isDrive(b, 0x01); });
+		worstStart = std::max(worstStart, ms < 0 ? 9999.0 : ms);
+		double t1 = monoNow();
+		e.setUiArrow(0, 0);
+		std::this_thread::sleep_for(150ms);
+		ms = cam.msUntil(t1, [](const Bytes &b) { return isDrive(b, 0x03) && b[7] == 0x03; });
+		worstStop = std::max(worstStop, ms < 0 ? 9999.0 : ms);
+		std::this_thread::sleep_for(6500ms); // volta ao repouso entre as tentativas
+	}
+	std::printf("  pior partida: %.1f ms, pior parada: %.1f ms\n", worstStart, worstStop);
+	CHECK(worstStart < 40);
+	CHECK(worstStop < 40);
+
 	e.stop();
+
+	// ---- câmera desligada / porta fechada: nenhuma thread pode ficar girando ----
+	std::printf("Câmera que não responde (porta fechada) não pode consumir CPU:\n");
+	{
+		Settings off = Settings::createDefault();
+		off.cameras[0].ip = "127.0.0.1";
+		off.cameras[0].port = 15398; // ninguém escuta
+		off.joystickEnabled = false;
+		Engine e2;
+		e2.start(off, nullptr);
+		std::this_thread::sleep_for(3s);
+		timespec a{}, b{};
+		clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
+		auto w0 = std::chrono::steady_clock::now();
+		std::this_thread::sleep_for(4s);
+		clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b);
+		double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+		double cpu = (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+		std::printf("  CPU do processo: %.2f%% de um núcleo\n", cpu / wall * 100);
+		CHECK(cpu / wall < 0.05); // antes da correção: ~50%
+		e2.stop();
+	}
+
 	std::printf("\n%s (%d falha(s))\n", fails ? "FALHOU" : "OK", fails);
 	return fails ? 1 : 0;
 }

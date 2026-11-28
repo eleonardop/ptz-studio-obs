@@ -40,6 +40,7 @@ brazilianportuguese.WelcomeLabel2=Este assistente vai instalar o [name/ver] no O
 Source: "..\release\{#PluginName}\bin\64bit\{#PluginName}.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\release\{#PluginName}\bin\64bit\{#PluginName}.dll"; DestDir: "{app}\bin\64bit"; Flags: ignoreversion
 Source: "..\release\{#PluginName}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\tools\medir-desempenho.ps1"; DestDir: "{app}\ferramentas"; Flags: ignoreversion
 Source: "..\docs\MANUAL.md"; DestDir: "{app}"; DestName: "MANUAL.txt"; Flags: ignoreversion isreadme
 
 [Code]

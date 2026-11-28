@@ -4,6 +4,7 @@
 
 #include "../core/settings.hpp"
 
+#include <QByteArray>
 #include <QJsonObject>
 #include <QString>
 
@@ -12,6 +13,9 @@ namespace ptz {
 QJsonObject settingsToJson(const Settings &s);
 Settings settingsFromJson(const QJsonObject &o);
 
+QByteArray settingsBytes(const Settings &s);
+// Grava bytes já prontos (pode ser chamada fora da thread da tela)
+bool writeSettingsBytes(const QByteArray &data, const QString &path, QString *error = nullptr);
 // Gravação atômica (arquivo temporário + troca) com cópia de segurança .bak
 bool saveSettingsFile(const Settings &s, const QString &path, QString *error = nullptr);
 Settings loadSettingsFile(const QString &path, QString *warning = nullptr);

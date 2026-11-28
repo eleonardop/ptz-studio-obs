@@ -1,6 +1,7 @@
 // PTZ Studio OBS - controle físico pelo DirectInput 8 (Windows)
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #include "../core/joystick.hpp"
+#include "../core/perf.hpp"
 
 #ifdef _WIN32
 
@@ -17,7 +18,10 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <optional>
+#include <thread>
 
 namespace ptz {
 
@@ -92,19 +96,33 @@ public:
 		}
 		wantSwitch_ = false;
 		if (!dev_) {
-			if (now - lastScan_ < 2.0)
+			// A busca (EnumDevices) é lenta e roda na thread "PTZ busca controle".
+			// Aqui só abrimos o controle que ela encontrou: o ciclo de controle nunca fica parado esperando.
+			DevInfo pick;
+			bool have = false;
+			{
+				std::lock_guard<std::mutex> g(listMu_);
+				if (pendingPick_) {
+					pick = *pendingPick_;
+					pendingPick_.reset();
+					have = true;
+				}
+			}
+			if (have)
+				open(pick);
+			if (!dev_) {
+				if (now - lastScanRequest_ >= 2.0) {
+					lastScanRequest_ = now;
+					requestScan();
+				}
 				return false;
-			lastScan_ = now;
-			scanAndOpen();
-			if (!dev_)
-				return false;
+			}
 		}
 		HRESULT hr = dev_->Poll();
 		if (FAILED(hr)) {
 			hr = dev_->Acquire();
 			if (FAILED(hr)) {
-				if (++failCount_ > 30) // ~0,3 s seguidos sem conseguir ler: controle desligado
-					release();
+				lostFor(now);
 				return false;
 			}
 			dev_->Poll();
@@ -114,15 +132,14 @@ public:
 		if (FAILED(hr)) {
 			if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED)
 				dev_->Acquire();
-			if (++failCount_ > 30)
-				release();
+			lostFor(now);
 			return false;
 		}
-		failCount_ = 0;
+		failSince_ = 0;
 		const LONG vals[8] = {st.lX, st.lY, st.lZ, st.lRx, st.lRy, st.lRz, st.rglSlider[0], st.rglSlider[1]};
 		for (int i = 0; i < 8; i++)
 			out.axes[i] = hasAxis_[i] ? std::clamp(vals[i] / 65535.0, 0.0, 1.0) : 0.5;
-		out.buttons.assign((size_t)buttonCount_, false);
+		out.buttons.assign((size_t)buttonCount_, false); // reaproveita a memória do vetor entre leituras
 		for (int i = 0; i < buttonCount_ && i < 128; i++)
 			out.buttons[i] = (st.rgbButtons[i] & 0x80) != 0;
 		DWORD pov = st.rgdwPOV[0];
@@ -132,6 +149,13 @@ public:
 
 	void shutdown() override
 	{
+		{
+			std::lock_guard<std::mutex> g(scanMu_);
+			scanStop_ = true;
+		}
+		scanCv_.notify_all();
+		if (scanner_.joinable())
+			scanner_.join();
 		release();
 		if (di_) {
 			di_->Release();
@@ -162,32 +186,72 @@ private:
 		return true;
 	}
 
-	void scanAndOpen()
+	// Tempo (não contagem de leituras) sem conseguir ler: independe da frequência do ciclo.
+	void lostFor(double now)
 	{
-		std::vector<DevInfo> list;
-		di_->EnumDevices(DI8DEVCLASS_GAMECTRL, enumCb, &list, DIEDFL_ATTACHEDONLY);
+		if (failSince_ == 0)
+			failSince_ = now;
+		else if (now - failSince_ > 0.3)
+			release(); // ~0,3 s seguidos sem conseguir ler: controle desligado
+	}
+
+	void requestScan()
+	{
 		{
+			std::lock_guard<std::mutex> g(scanMu_);
+			scanRequested_ = true;
+			scanPreferred_ = preferred_;
+		}
+		if (!scanner_.joinable())
+			scanner_ = std::thread([this] { scanLoop(); });
+		scanCv_.notify_all();
+	}
+
+	// Thread "PTZ busca controle": dorme parada (sem CPU) e só acorda quando o ciclo pede uma busca,
+	// ou seja, apenas enquanto nenhum controle está conectado (no máximo a cada 2 s).
+	void scanLoop()
+	{
+		perf::ThreadScope ts("PTZ busca controle");
+		IDirectInput8W *di = nullptr; // instância própria desta thread, só para enumerar
+		if (FAILED(DirectInput8Create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W,
+					      (void **)&di, nullptr)))
+			di = nullptr;
+		for (;;) {
+			std::string pref;
+			{
+				std::unique_lock<std::mutex> lk(scanMu_);
+				scanCv_.wait(lk, [&] { return scanStop_ || scanRequested_; });
+				if (scanStop_)
+					break;
+				scanRequested_ = false;
+				pref = scanPreferred_;
+			}
+			if (!di)
+				continue;
+			std::vector<DevInfo> list;
+			di->EnumDevices(DI8DEVCLASS_GAMECTRL, enumCb, &list, DIEDFL_ATTACHEDONLY);
+			const DevInfo *pick = nullptr;
+			if (!pref.empty())
+				for (auto &d : list)
+					if (containsNoCase(d.name, pref)) {
+						pick = &d;
+						break;
+					}
+			if (!pick)
+				for (auto &d : list)
+					if (containsNoCase(d.name, "GameSir")) {
+						pick = &d;
+						break;
+					}
+			if (!pick && !list.empty())
+				pick = &list.front();
 			std::lock_guard<std::mutex> g(listMu_);
 			lastList_ = list;
+			if (pick)
+				pendingPick_ = *pick;
 		}
-		if (list.empty())
-			return;
-		const DevInfo *pick = nullptr;
-		if (!preferred_.empty())
-			for (auto &d : list)
-				if (containsNoCase(d.name, preferred_)) {
-					pick = &d;
-					break;
-				}
-		if (!pick)
-			for (auto &d : list)
-				if (containsNoCase(d.name, "GameSir")) {
-					pick = &d;
-					break;
-				}
-		if (!pick)
-			pick = &list.front();
-		open(*pick);
+		if (di)
+			di->Release();
 	}
 
 	void open(const DevInfo &d)
@@ -202,6 +266,7 @@ private:
 		HWND w = hwnd_ ? hwnd_ : GetDesktopWindow();
 		if (FAILED(dev->SetCooperativeLevel(w, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE)))
 			dev->SetCooperativeLevel(GetDesktopWindow(), DISCL_BACKGROUND | DISCL_NONEXCLUSIVE);
+		// buffer 0 (sem fila de eventos): só lemos o estado atual, nada se acumula na memória
 		for (int i = 0; i < 8; i++) {
 			DIPROPRANGE r{};
 			r.diph.dwSize = sizeof r;
@@ -233,7 +298,7 @@ private:
 		dev->Acquire();
 		dev_ = dev;
 		name_ = d.name;
-		failCount_ = 0;
+		failSince_ = 0;
 	}
 
 	void release()
@@ -253,13 +318,20 @@ private:
 	bool hasAxis_[8] = {};
 	int buttonCount_ = 0;
 	int povCount_ = 0;
-	int failCount_ = 0;
-	double lastScan_ = -100;
+	double failSince_ = 0;
+	double lastScanRequest_ = -100;
 	std::string name_;
 	std::string preferred_;
 	bool wantSwitch_ = false;
 	std::mutex listMu_;
 	std::vector<DevInfo> lastList_;
+	std::optional<DevInfo> pendingPick_;
+	std::thread scanner_;
+	std::mutex scanMu_;
+	std::condition_variable scanCv_;
+	bool scanRequested_ = false;
+	bool scanStop_ = false;
+	std::string scanPreferred_;
 };
 
 } // namespace

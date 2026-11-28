@@ -24,6 +24,7 @@ target_sources(
     src/core/controller.cpp
     src/core/net.cpp
     src/core/engine.cpp
+    src/core/perf.cpp
     src/platform/joystick-dinput.cpp
 )
 set_property(TARGET ptz-core PROPERTY POSITION_INDEPENDENT_CODE ON)

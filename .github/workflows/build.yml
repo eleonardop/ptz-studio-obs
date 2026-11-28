@@ -14,13 +14,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compilar e rodar os testes (com detectores de erro de memória e de threads)
         run: |
-          SRC="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/platform/joystick-dinput.cpp"
+          SRC="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp src/platform/joystick-dinput.cpp"
           g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -pthread tests/core-tests.cpp $SRC -o core-tests
           ./core-tests
           g++ -std=c++17 -O1 -g -fsanitize=address,undefined -pthread tests/engine-sim-test.cpp $SRC -o sim-asan
           ./sim-asan
           g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/engine-sim-test.cpp $SRC -o sim-tsan
           ./sim-tsan
+
+      - name: Medição de desempenho do motor (informativa)
+        run: |
+          CORE="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp"
+          g++ -std=c++17 -O2 -pthread tests/perf-bench.cpp $CORE -o perf-bench
+          ./perf-bench 10
 
   windows:
     name: Plug-in e instalador (Windows x64)
@@ -41,6 +47,19 @@ jobs:
       - name: Testes da lógica (Windows)
         shell: pwsh
         run: ./build_x64/RelWithDebInfo/ptz-core-tests.exe
+
+      - name: Conferir o script de medição (sintaxe e uma execução curta)
+        shell: powershell
+        run: |
+          $err = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\tools\medir-desempenho.ps1", [ref]$null, [ref]$err)
+          if ($err.Count) { $err | ForEach-Object { $_.ToString() }; throw "erro de sintaxe no script" }
+          Start-Process -FilePath notepad.exe
+          Start-Sleep -Seconds 2
+          & .\tools\medir-desempenho.ps1 -Cenario "teste sem plug-in" -Segundos 3 -Processo notepad -Arquivo "$env:RUNNER_TEMP\m.csv"
+          & .\tools\medir-desempenho.ps1 -Cenario "teste 2" -Segundos 3 -Processo notepad -Arquivo "$env:RUNNER_TEMP\m.csv"
+          Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
+          if (-not (Test-Path "$env:RUNNER_TEMP\m.csv")) { throw "o script não gravou o CSV" }
 
       - name: Montar a pasta do plug-in
         shell: pwsh
@@ -71,6 +90,7 @@ jobs:
           Remove-Item release/ptz-studio-obs/bin/64bit/*.pdb -ErrorAction SilentlyContinue
           Copy-Item release/ptz-studio-obs/bin/64bit/ptz-studio-obs.dll release/ptz-studio-obs/ptz-studio-obs.dll
           Copy-Item docs/MANUAL.md release/ptz-studio-obs/MANUAL.txt
+          Copy-Item tools/medir-desempenho.ps1 release/ptz-studio-obs/
           Compress-Archive -Path release/ptz-studio-obs -DestinationPath "release/PTZ-Studio-OBS-$ver-manual.zip" -Force
 
       - name: Publicar na página de Releases

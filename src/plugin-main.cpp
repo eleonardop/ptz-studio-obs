@@ -207,9 +207,17 @@ void frontendEvent(enum obs_frontend_event event, void *)
 		break;
 	}
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
-		if (g_loaded)
+		if (g_loaded) {
+			// "no ar" atualizado na hora da troca (não espera a verificação de reserva)
+			PluginState::get().refreshLive();
 			PluginState::get().onSceneChanged(false, currentSceneName(false),
 							  obs_frontend_preview_program_mode_active());
+		}
+		break;
+	case OBS_FRONTEND_EVENT_TRANSITION_STOPPED: // fim da transição: a cena anterior saiu do ar
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+		if (g_loaded)
+			PluginState::get().refreshLive();
 		break;
 	case OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED:
 		if (g_loaded && obs_frontend_preview_program_mode_active())

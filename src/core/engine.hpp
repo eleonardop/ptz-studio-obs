@@ -9,6 +9,7 @@
 #include "settings.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <map>
 #include <memory>
@@ -82,6 +83,8 @@ public:
 	std::vector<std::string> joystickDevices() const;
 	std::vector<std::string> takeMessages();
 	void notify(const std::string &m) { post(m); }
+	// Resumo do tempo de CPU de cada thread (chamar depois de stop()).
+	std::string perfReport() const;
 	// Verdadeiro uma vez depois que o motor trocou a câmera ativa sozinho (controle/atalho).
 	bool takeActiveCameraChanged(std::string &id);
 
@@ -95,6 +98,9 @@ private:
 	void sendActive(const Bytes &b);
 	void attachClient(const std::shared_ptr<ViscaClient> &c, const std::string &id);
 	void imageHold(bool brightness, int dir, double now);
+	void wakeLoop();
+	void requestZoomRead(double fastSeconds);
+	void reapLater(std::vector<std::shared_ptr<ViscaClient>> &&clients);
 
 	mutable std::mutex mu_;
 	std::shared_ptr<const Settings> settings_;
@@ -114,6 +120,19 @@ private:
 	bool joyWasConnected_ = false;
 
 	std::atomic<int> uiDx_{0}, uiDy_{0}, uiZoom_{0};
+
+	// O ciclo de controle dorme até o próximo passo OU até ser acordado por um comando (tela, atalho, preset).
+	std::mutex wakeMu_;
+	std::condition_variable wakeCv_;
+	bool wakeFlag_ = false;
+	// thread de trabalho (leitura do zoom e do brilho): acorda só quando pedem ou no intervalo longo
+	std::mutex workMu_;
+	std::condition_variable workCv_;
+	std::atomic<bool> zoomReadReq_{false};
+	// conexões desligadas em segundo plano (o desligamento espera as threads delas terminarem)
+	std::mutex reapMu_;
+	std::vector<std::thread> reapers_;
+	double startTime_ = 0;
 	std::atomic<int> hk_[(int)HotkeyHold::Count] = {};
 
 	std::set<std::string> live_;
@@ -122,6 +141,14 @@ private:
 
 	mutable std::mutex viewMu_;
 	InputView view_;
+	// a leitura detalhada do controle só é copiada enquanto a janela de configurações estiver pedindo
+	mutable std::atomic<double> viewWantedUntil_{0};
+	std::atomic<bool> joyConnected_{false};
+	std::string joyName_; // protegido por viewMu_; muda só ao conectar/desconectar
+	// listas de eixos observados, recalculadas só quando as configurações mudam
+	const Settings *watchFor_ = nullptr;
+	std::vector<int> watched_, watchedAll_;
+	InputSnapshot snap_;
 	std::vector<std::string> devices_;
 	std::atomic<Action> holdingAction_{Action::Nenhuma};
 	std::atomic<double> holdProgress_{0};

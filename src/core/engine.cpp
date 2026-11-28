@@ -1,6 +1,7 @@
 // PTZ Studio OBS - motor
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #include "engine.hpp"
+#include "perf.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -102,6 +103,7 @@ void Engine::attachClient(const std::shared_ptr<ViscaClient> &c, const std::stri
 				post(name + ": sem resposta da câmera.");
 			} else if (st == LinkState::Conectado) {
 				ctl_->reassertStopIfIdle(monoNow());
+				requestZoomRead(0);
 			}
 		});
 }
@@ -113,6 +115,8 @@ void Engine::start(const Settings &s, void *nativeWindow)
 	netInit();
 	hwnd_ = nativeWindow;
 	running_ = true;
+	startTime_ = monoNow();
+	perf::reset();
 	// conexões criadas antes da partida (configuração aplicada cedo) nunca foram abertas: recria todas
 	std::map<std::string, std::shared_ptr<ViscaClient>> old;
 	{
@@ -133,6 +137,11 @@ void Engine::stop()
 		return;
 	ctl_->stopAll("encerrando");
 	running_ = false;
+	wakeLoop();
+	{
+		std::lock_guard<std::mutex> g(workMu_);
+	}
+	workCv_.notify_all();
 	if (loopThread_.joinable())
 		loopThread_.join();
 	if (guardianThread_.joinable())
@@ -153,6 +162,14 @@ void Engine::stop()
 	for (auto &kv : old)
 		kv.second->disconnect();
 	old.clear();
+	std::vector<std::thread> reapers;
+	{
+		std::lock_guard<std::mutex> g(reapMu_);
+		reapers.swap(reapers_);
+	}
+	for (auto &t : reapers)
+		if (t.joinable())
+			t.join();
 }
 
 void Engine::applySettings(const Settings &in)
@@ -198,9 +215,7 @@ void Engine::applySettings(const Settings &in)
 			activeChangedLink = true;
 	if (oldActive != activeId_ || activeChangedLink)
 		ctl_->stopAll("troca de câmera"); // ainda vai para a câmera antiga
-	for (auto &c : toDrop)
-		c->disconnect();
-	toDrop.clear();
+	reapLater(std::move(toDrop));
 	for (auto &p : toConnect) {
 		attachClient(p.first, p.second.id);
 		if (running_)
@@ -212,9 +227,16 @@ void Engine::applySettings(const Settings &in)
 		std::lock_guard<std::mutex> g2(txMu_);
 		activeTx_ = it != clients_.end() ? it->second : nullptr;
 	}
+	{
+		// monitor de conexão: 3 s na câmera ativa; 10 s nas outras (só precisam estar prontas para presets de cena)
+		std::lock_guard<std::mutex> g(mu_);
+		for (auto &kv : clients_)
+			kv.second->setHealthInterval(kv.first == activeId_ ? 3000 : 10000);
+	}
 	ctl_->setMotion(ns->motion);
 	if (auto cam = ns->activeCamera())
 		ctl_->setCamera(*cam);
+	wakeLoop();
 	if (oldActive != activeId_ || activeChangedLink) {
 		brightness_ = -1;
 		expCompOn_ = false;
@@ -262,6 +284,7 @@ void Engine::setUiArrow(int dx, int dy)
 	uiDy_ = dy;
 	if (dx || dy)
 		ctl_->requestUiControl();
+	wakeLoop();
 }
 
 void Engine::setUiZoom(int dir)
@@ -269,23 +292,27 @@ void Engine::setUiZoom(int dir)
 	uiZoom_ = dir > 0 ? 1 : dir < 0 ? -1 : 0;
 	if (dir)
 		ctl_->requestUiControl();
+	wakeLoop();
 }
 
 void Engine::setUiFocus(int dir)
 {
 	ctl_->setUiFocus(dir);
+	wakeLoop();
 }
 
 void Engine::uiRecallPreset(int slot)
 {
 	if (ctl_->recallPreset(slot, monoNow())) {
-		fastZoomUntil_ = monoNow() + 6;
+		requestZoomRead(6);
+		wakeLoop();
 		post("Preset " + std::to_string(slot) + " acionado");
 	}
 }
 
 void Engine::uiSavePreset(int slot)
 {
+	wakeLoop();
 	if (ctl_->savePreset(slot, monoNow()))
 		post("Preset " + std::to_string(slot) + " gravado na câmera");
 }
@@ -293,7 +320,8 @@ void Engine::uiSavePreset(int slot)
 void Engine::uiHome()
 {
 	ctl_->home(monoNow());
-	fastZoomUntil_ = monoNow() + 6;
+	requestZoomRead(6);
+	wakeLoop();
 	post("Indo para a posição inicial (Home)");
 }
 
@@ -301,6 +329,7 @@ void Engine::uiStop()
 {
 	uiDx_ = uiDy_ = uiZoom_ = 0;
 	ctl_->stopAll("parar");
+	wakeLoop();
 }
 
 void Engine::autoFocus(bool on)
@@ -372,6 +401,7 @@ void Engine::setHotkeyHold(HotkeyHold h, bool pressed)
 	int i = (int)h;
 	if (i >= 0 && i < (int)HotkeyHold::Count)
 		hk_[i] = pressed ? 1 : 0;
+	wakeLoop();
 }
 
 void Engine::recallPresetOn(const std::string &cameraId, int slot)
@@ -456,10 +486,10 @@ EngineStatus Engine::status() const
 		st.linkDetail = c->detail();
 		st.rttMs = c->lastRoundTripMs();
 	}
-	{
+	st.joystickConnected = joyConnected_.load();
+	if (st.joystickConnected) {
 		std::lock_guard<std::mutex> g(viewMu_);
-		st.joystickConnected = view_.connected;
-		st.joystickName = view_.name;
+		st.joystickName = joyName_;
 	}
 	auto own = ctl_->inControl();
 	st.owner = !own ? "" : (*own == Source::Fisico ? "controle" : "tela");
@@ -475,77 +505,149 @@ EngineStatus Engine::status() const
 
 InputView Engine::inputView() const
 {
+	viewWantedUntil_ = monoNow() + 1.0; // a janela de configurações está olhando: copiar a leitura detalhada
 	std::lock_guard<std::mutex> g(viewMu_);
 	return view_;
 }
 
 std::vector<std::string> Engine::joystickDevices() const
 {
+	viewWantedUntil_ = monoNow() + 1.0;
 	std::lock_guard<std::mutex> g(viewMu_);
 	return devices_;
 }
 
 // ---------------------------------------------------------------- threads
 
+void Engine::wakeLoop()
+{
+	{
+		std::lock_guard<std::mutex> g(wakeMu_);
+		wakeFlag_ = true;
+	}
+	wakeCv_.notify_one();
+}
+
+void Engine::requestZoomRead(double fastSeconds)
+{
+	if (fastSeconds > 0) {
+		double until = monoNow() + fastSeconds;
+		if (until > fastZoomUntil_.load())
+			fastZoomUntil_ = until;
+	}
+	zoomReadReq_ = true;
+	{
+		std::lock_guard<std::mutex> g(workMu_);
+	}
+	workCv_.notify_one();
+}
+
+void Engine::reapLater(std::vector<std::shared_ptr<ViscaClient>> &&clients)
+{
+	if (clients.empty())
+		return;
+	// O desligamento espera as threads da conexão terminarem (até ~0,5 s): nunca na thread da tela do OBS.
+	std::lock_guard<std::mutex> g(reapMu_);
+	reapers_.emplace_back([list = std::move(clients)]() mutable {
+		perf::ThreadScope ts("PTZ desliga conexão");
+		for (auto &c : list)
+			c->disconnect();
+		list.clear();
+	});
+}
+
+std::string Engine::perfReport() const
+{
+	return perf::report(monoNow() - startTime_);
+}
+
+// Ciclo de controle. Frequência adaptativa, sem prejudicar suavidade nem parada:
+//   * 100 Hz (10 ms) sempre que algo se move, a parada está sendo reforçada, um botão está apertado
+//     ou a câmera ainda vai confirmar um preset;
+//   * ~60 Hz (16 ms) com o controle conectado e parado (mesma cadência do PTZ Studio);
+//   * sem controle e sem nada acontecendo: dorme até 100 ms, mas ACORDA NA HORA com qualquer comando
+//     da tela, atalho ou preset (wakeLoop).
 void Engine::loop()
 {
+	perf::ThreadScope ts("PTZ controle");
 	joy_ = createJoystick();
 	joy_->setWindow(hwnd_);
 	double last = monoNow();
 	double lastDevList = -100;
 	std::string preferred;
+	bool wasPanTilt = false, wasZoom = false;
 	while (running_) {
 		double now = monoNow();
 		double dt = std::max(0.001, std::min(0.1, now - last));
 		last = now;
 		auto s = settings();
+		bool viewWanted = now < viewWantedUntil_.load();
 
 		if (s->joystickName != preferred) {
 			preferred = s->joystickName;
 			joy_->setPreferred(preferred);
 		}
+		if (watchFor_ != s.get()) {
+			watchFor_ = s.get();
+			watched_.clear();
+			for (auto &b : s->bindings) {
+				if (b.button >= 2000)
+					watched_.push_back(b.button);
+				if (b.modifier >= 2000)
+					watched_.push_back(b.modifier);
+			}
+			watchedAll_ = watched_; // para a tela de mapeamento: todos os eixos nos dois sentidos
+			for (int i = 0; i < 8; i++) {
+				watchedAll_.push_back(vbtn::axisPlus(i));
+				watchedAll_.push_back(vbtn::axisMinus(i));
+			}
+		}
 
-		InputSnapshot snap;
-		bool ok = s->joystickEnabled && joy_->poll(snap);
+		bool joyActive = false;
+		bool ok = s->joystickEnabled && joy_->poll(snap_);
 		if (ok) {
 			if (!joyWasConnected_) {
 				rest_.reset();
 				router_.reset();
-				post("Controle conectado: " + joy_->name());
+				std::string n = joy_->name();
+				{
+					std::lock_guard<std::mutex> g(viewMu_);
+					joyName_ = n;
+				}
+				joyConnected_ = true;
+				post("Controle conectado: " + n);
 			}
-			rest_.offer(snap.axes, now);
-			std::vector<int> watched;
-			for (auto &b : s->bindings) {
-				if (b.button >= 2000)
-					watched.push_back(b.button);
-				if (b.modifier >= 2000)
-					watched.push_back(b.modifier);
+			rest_.offer(snap_.axes, now);
+			const auto &watch = (rest_.ready && viewWanted) ? watchedAll_ : watched_;
+			InterpretedInput in = interp::interpret(snap_, s->axisMap, rest_.rest, watch);
+			if (viewWanted) {
+				std::lock_guard<std::mutex> g(viewMu_);
+				view_.connected = true;
+				view_.name = joyName_;
+				view_.axes = snap_.axes;
+				view_.rest = rest_.rest;
+				view_.pressed = in.pressed;
+				view_.buttonCount = (int)snap_.buttons.size();
 			}
-			// para a tela de mapeamento: todos os eixos nos dois sentidos
-			std::vector<int> all = watched;
-			for (int i = 0; i < 8; i++) {
-				all.push_back(vbtn::axisPlus(i));
-				all.push_back(vbtn::axisMinus(i));
-			}
-			InterpretedInput in = interp::interpret(snap, s->axisMap, rest_.rest, rest_.ready ? all : watched);
-			std::set<int> forView = in.pressed;
 			if (!rest_.ready) {
 				// até o repouso ser gravado, nenhum "botão de eixo" dispara
 				for (auto it = in.pressed.begin(); it != in.pressed.end();)
 					it = *it >= 2000 ? in.pressed.erase(it) : std::next(it);
 				in.analog.clear();
+			} else if (viewWanted) {
+				// eixos observados só por causa da tela de mapeamento não acionam funções
+				for (auto it = in.pressed.begin(); it != in.pressed.end();)
+					it = (*it >= 2000 && std::find(watched_.begin(), watched_.end(), *it) == watched_.end())
+						     ? in.pressed.erase(it)
+						     : std::next(it);
 			}
 			router_.update(in.pressed, s->bindings, now, &in.analog, s->holdMs);
 			ctl_->setAnalog(Source::Fisico, in.x, in.y, in.z, now);
-			{
-				std::lock_guard<std::mutex> g(viewMu_);
-				view_.connected = true;
-				view_.name = joy_->name();
-				view_.axes = snap.axes;
-				view_.rest = rest_.rest;
-				view_.pressed = forView;
-				view_.buttonCount = (int)snap.buttons.size();
-			}
+			// "ativo" = fora da zona morta (a folga natural do analógico não deixa o ciclo acelerado à toa)
+			joyActive = !in.pressed.empty() || !in.analog.empty() ||
+				    std::fabs(in.x) > s->motion.pan.deadzone * 0.8 ||
+				    std::fabs(in.y) > s->motion.tilt.deadzone * 0.8 ||
+				    (s->axisMap.zoomAxis >= 0 && std::fabs(in.z) > s->motion.zoom.deadzone * 0.8);
 			if (rest_.warned) {
 				rest_.warned = false;
 				post("Um gatilho parecia apertado quando o controle conectou; o repouso anterior foi mantido.");
@@ -556,15 +658,19 @@ void Engine::loop()
 				router_.reset();
 				if (ctl_->moving())
 					ctl_->safetyStop("controle desconectado");
+				joyConnected_ = false;
+				{
+					std::lock_guard<std::mutex> g(viewMu_);
+					joyName_.clear();
+					view_.connected = false;
+					view_.name.clear();
+					view_.pressed.clear();
+				}
 				post("Controle desconectado");
 			}
-			std::lock_guard<std::mutex> g(viewMu_);
-			view_.connected = false;
-			view_.name.clear();
-			view_.pressed.clear();
 		}
 		joyWasConnected_ = ok;
-		if (now - lastDevList > 3) {
+		if (viewWanted && now - lastDevList > 3) {
 			lastDevList = now;
 			auto names = joy_->deviceNames();
 			std::lock_guard<std::mutex> g(viewMu_);
@@ -579,9 +685,10 @@ void Engine::loop()
 		int tilt = c1(router_.heldTilt + H(HotkeyHold::TiltCima) - H(HotkeyHold::TiltBaixo));
 		int zoom = c1(router_.heldZoom + H(HotkeyHold::ZoomAproximar) - H(HotkeyHold::ZoomAfastar));
 		int focus = c1(router_.heldFocus + H(HotkeyHold::FocoDistante) - H(HotkeyHold::FocoProximo));
+		int ux = uiDx_.load(), uy = uiDy_.load(), uz = uiZoom_.load();
 		ctl_->setDigital(pan, tilt, zoom, focus);
 		ctl_->setTriggerZoom(router_.heldZoomAnalog);
-		ctl_->setAnalog(Source::Tela, uiDx_.load(), uiDy_.load(), uiZoom_.load(), now);
+		ctl_->setAnalog(Source::Tela, ux, uy, uz, now);
 
 		imageHold(true, router_.heldBright, now);
 		imageHold(false, router_.heldExposure, now);
@@ -594,19 +701,36 @@ void Engine::loop()
 		ctl_->setLiveFactor(live && s->liveLimitSpeed ? s->liveSpeedPercent / 100.0 : 1.0);
 
 		ctl_->tick(dt, now);
-		if (ctl_->sentZoom() != 0)
-			fastZoomUntil_ = now + 2;
 
-		double next = now + 0.010;
-		double wait = next - monoNow();
-		if (wait > 0)
-			std::this_thread::sleep_for(std::chrono::microseconds((long long)(wait * 1e6)));
+		// leitura do zoom só quando faz diferença: enquanto o zoom anda e ao começar um movimento
+		bool zoomNow = ctl_->sentZoom() != 0;
+		bool ptNow = ctl_->sentPan() != 0 || ctl_->sentTilt() != 0;
+		if (zoomNow)
+			fastZoomUntil_ = now + 2;
+		if (zoomNow && !wasZoom)
+			requestZoomRead(2);
+		if (ptNow && !wasPanTilt && s->motion.reducePanTiltWithZoom)
+			requestZoomRead(0);
+		wasZoom = zoomNow;
+		wasPanTilt = ptNow;
+
+		bool busy = ctl_->needsFastTick() || joyActive || ux || uy || uz || pan || tilt || zoom || focus ||
+			    router_.heldBright || router_.heldExposure || router_.holdingAction != Action::Nenhuma;
+		double period = busy ? 0.010 : (ok ? 0.016 : 0.100);
+		auto deadline = std::chrono::steady_clock::now() +
+				std::chrono::microseconds((long long)((now + period - monoNow()) * 1e6));
+		std::unique_lock<std::mutex> lk(wakeMu_);
+		wakeCv_.wait_until(lk, deadline, [&] { return wakeFlag_ || !running_; });
+		wakeFlag_ = false;
 	}
 	joy_->shutdown();
 }
 
 void Engine::guardianLoop()
 {
+	// Mantido em 10 verificações por segundo de propósito: é a parada de proteção caso o ciclo trave.
+	// Custo: só leituras atômicas; não envia nada enquanto o ciclo estiver saudável.
+	perf::ThreadScope ts("PTZ guardião");
 	while (running_) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		try {
@@ -616,17 +740,40 @@ void Engine::guardianLoop()
 	}
 }
 
+// Leitura do zoom (para a redução de velocidade e o número no painel) e do brilho.
+// Não fica perguntando à câmera o tempo todo: lê ao conectar, enquanto o zoom anda (a cada 150 ms),
+// ao começar um movimento, depois de preset/Home e, fora isso, uma vez a cada 10 s.
 void Engine::workerLoop()
 {
-	double nextZoom = 0;
+	perf::ThreadScope ts("PTZ trabalho");
+	double nextPeriodic = 0;
+	double lastRead = 0;
 	while (running_) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		{
+			std::unique_lock<std::mutex> lk(workMu_);
+			double now = monoNow();
+			bool fast = now < fastZoomUntil_.load();
+			double due = fast ? lastRead + 0.15 : nextPeriodic;
+			if (!zoomReadReq_ && !needBrightRead_ && now < due) {
+				double wait = std::min(due - now, 10.0);
+				workCv_.wait_for(lk, std::chrono::microseconds((long long)(wait * 1e6)),
+						 [&] { return !running_ || zoomReadReq_ || needBrightRead_; });
+			}
+		}
+		if (!running_)
+			break;
 		auto c = activeClient();
 		auto s = settings();
 		auto cam = s->activeCamera();
-		if (!c || !cam || c->state() != LinkState::Conectado)
-			continue;
 		double now = monoNow();
+		if (!c || !cam || c->state() != LinkState::Conectado) {
+			// sem conexão: nada para ler; volta a dormir (o pedido é refeito quando a câmera responder)
+			zoomReadReq_ = false;
+			if (needBrightRead_.exchange(false))
+				post("A câmera não está conectada.");
+			nextPeriodic = now + 10;
+			continue;
+		}
 		if (needBrightRead_.exchange(false)) {
 			Response r;
 			int v = 0;
@@ -637,10 +784,14 @@ void Engine::workerLoop()
 			} else {
 				post("A câmera não informou o brilho (comando 04 A1). Use a exposição + / −.");
 			}
+			now = monoNow();
 		}
-		if (now < nextZoom)
+		bool fast = now < fastZoomUntil_.load();
+		bool due = zoomReadReq_.exchange(false) || (fast && now - lastRead >= 0.15) || now >= nextPeriodic;
+		if (!due)
 			continue;
-		nextZoom = now + (now < fastZoomUntil_.load() ? 0.15 : 0.6);
+		lastRead = now;
+		nextPeriodic = now + 10;
 		Response r;
 		int pos = 0;
 		if (c->inquire(visca::zoomPositionInquiry(cam->viscaAddress), 400, r, visca::isValueReply) &&

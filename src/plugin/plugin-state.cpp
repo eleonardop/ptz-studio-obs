@@ -3,6 +3,10 @@
 #include "plugin-state.hpp"
 #include "config-store.hpp"
 
+#include "../core/perf.hpp"
+
+#include <QElapsedTimer>
+
 #include <obs.h>
 #include <plugin-support.h>
 
@@ -28,9 +32,11 @@ void PluginState::destroy()
 PluginState::PluginState() : engine_(std::make_unique<Engine>())
 {
 	saveTimer_.setSingleShot(true);
-	saveTimer_.setInterval(800);
+	saveTimer_.setInterval(2000); // junta várias mudanças seguidas (ex.: arrastar a velocidade) numa gravação só
 	connect(&saveTimer_, &QTimer::timeout, this, &PluginState::saveNow);
-	pollTimer_.setInterval(250);
+	// Verificação de reserva (1 vez por segundo) do "no ar" e da câmera trocada pelo controle.
+	// O caso principal (troca de cena/transição) é tratado na hora pelos eventos do OBS (refreshLive).
+	pollTimer_.setInterval(1000);
 	connect(&pollTimer_, &QTimer::timeout, this, &PluginState::poll);
 }
 
@@ -60,9 +66,13 @@ void PluginState::shutdown()
 		saveTimer_.stop();
 		saveNow();
 	}
+	if (writer_.joinable())
+		writer_.join(); // termina a gravação em andamento antes de o OBS fechar
 	if (started_) {
 		engine_->stop();
 		started_ = false;
+		std::string rep = engine_->perfReport();
+		obs_log(LOG_INFO, "desempenho do PTZ Studio nesta sessão:\n%s", rep.c_str());
 	}
 }
 
@@ -72,20 +82,55 @@ void PluginState::apply(const Settings &in)
 	settings_.normalize();
 	engine_->applySettings(settings_);
 	saveTimer_.start();
+	if (started_) {
+		lastLive_.clear(); // fonte de vídeo da câmera pode ter mudado
+		refreshLive();
+	}
 	emit settingsChanged();
 }
 
+// O arquivo é montado aqui (rápido) e gravado no disco numa thread à parte:
+// a tela do OBS nunca espera o disco, mesmo durante a transmissão.
 void PluginState::saveNow()
 {
 	if (path_.isEmpty())
 		return;
-	QString err;
-	if (!saveSettingsFile(settings_, path_, &err))
-		obs_log(LOG_WARNING, "não foi possível gravar as configurações: %s", err.toUtf8().constData());
+	QByteArray data = settingsBytes(settings_);
+	{
+		std::lock_guard<std::mutex> g(writeMu_);
+		pending_ = data;
+		hasPending_ = true;
+		if (writerBusy_)
+			return; // a thread que já está gravando pega esta versão em seguida
+		writerBusy_ = true;
+	}
+	if (writer_.joinable())
+		writer_.join(); // a anterior já terminou (writerBusy_ estava falso)
+	QString path = path_;
+	writer_ = std::thread([this, path] {
+		perf::ThreadScope ts("PTZ gravação");
+		for (;;) {
+			QByteArray d;
+			{
+				std::lock_guard<std::mutex> g(writeMu_);
+				if (!hasPending_) {
+					writerBusy_ = false;
+					return;
+				}
+				d = pending_;
+				hasPending_ = false;
+			}
+			QString err;
+			if (!writeSettingsBytes(d, path, &err))
+				obs_log(LOG_WARNING, "não foi possível gravar as configurações: %s", err.toUtf8().constData());
+		}
+	});
 }
 
 void PluginState::poll()
 {
+	QElapsedTimer cost;
+	cost.start();
 	// câmera trocada pelo controle ou atalho
 	std::string id;
 	if (engine_->takeActiveCameraChanged(id) && id != settings_.activeCameraId) {
@@ -93,7 +138,14 @@ void PluginState::poll()
 		saveTimer_.start();
 		emit settingsChanged();
 	}
-	// quais câmeras estão no ar (fonte visível no Programa)
+	refreshLive();
+	perf::addUiSeconds(cost.nsecsElapsed() / 1e9);
+}
+
+// Quais câmeras estão no ar (fonte visível no Programa). Chamado nos eventos de cena/transição do OBS
+// e pela verificação de reserva de 1 s; só avisa o motor quando algo muda.
+void PluginState::refreshLive()
+{
 	std::set<std::string> live;
 	for (auto &c : settings_.cameras) {
 		if (c.obsSource.empty())
@@ -105,7 +157,10 @@ void PluginState::poll()
 			obs_source_release(src);
 		}
 	}
-	engine_->setLiveCameras(live);
+	if (live != lastLive_) {
+		lastLive_ = live;
+		engine_->setLiveCameras(live);
+	}
 }
 
 bool PluginState::cameraLive(const std::string &cameraId) const

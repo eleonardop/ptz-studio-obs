@@ -3,6 +3,7 @@
 #pragma once
 
 #include <QPointer>
+#include <QString>
 #include <QTimer>
 #include <QWidget>
 
@@ -24,6 +25,7 @@ public:
 
 protected:
 	void hideEvent(QHideEvent *e) override;
+	void showEvent(QShowEvent *e) override;
 	void changeEvent(QEvent *e) override;
 
 private slots:
@@ -58,6 +60,10 @@ private:
 	QTimer msgClear_;
 	QTimer speedApply_;
 	bool updating_ = false;
+	// últimos valores mostrados (para não redesenhar o que não mudou)
+	QString dotColor_;
+	QString camSig_;
+	QString presetSig_;
 };
 
 void openSettingsDialog(QWidget *parent);

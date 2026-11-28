@@ -2,6 +2,7 @@
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #include "net.hpp"
 #include "input.hpp"
+#include "perf.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -129,37 +130,48 @@ bool UdpSocket::sendTo(const Bytes &d, const std::string &ip, int port)
 	return n == (decltype(n))d.size();
 }
 
-bool UdpSocket::receive(Bytes &out, int timeoutMs, std::string *fromIp)
+int UdpSocket::receiveEx(Bytes &out, int timeoutMs, std::string *fromIp)
 {
 	if (fd_ == kInvalid)
-		return false;
+		return -1;
 #ifdef _WIN32
 	fd_set rs;
 	FD_ZERO(&rs);
 	FD_SET((SOCKET)fd_, &rs);
 	timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
 	int r = ::select(0, &rs, nullptr, nullptr, &tv);
-	if (r <= 0)
-		return false;
+	if (r == 0)
+		return 0;
+	if (r < 0)
+		return -1;
 #else
 	pollfd p{(int)fd_, POLLIN, 0};
 	int r = ::poll(&p, 1, timeoutMs);
-	if (r <= 0 || !(p.revents & POLLIN))
-		return false;
+	if (r == 0)
+		return 0;
+	if (r < 0 || (p.revents & POLLNVAL))
+		return -1;
+	// POLLERR (ex.: "porta inalcançável") também precisa do recvfrom: é ele que limpa o erro pendente.
+	// Sem isso o poll volta na hora para sempre e a thread gira sem parar.
 #endif
 	uint8_t buf[2048];
 	sockaddr_in from{};
 	socklen_t len = sizeof from;
 	auto n = ::recvfrom((decltype(::socket(0, 0, 0)))fd_, (char *)buf, sizeof buf, 0, (sockaddr *)&from, &len);
 	if (n <= 0)
-		return false;
+		return -1;
 	out.assign(buf, buf + n);
 	if (fromIp) {
 		char s[INET_ADDRSTRLEN] = {0};
 		inet_ntop(AF_INET, &from.sin_addr, s, sizeof s);
 		*fromIp = s;
 	}
-	return true;
+	return 1;
+}
+
+bool UdpSocket::receive(Bytes &out, int timeoutMs, std::string *fromIp)
+{
+	return receiveEx(out, timeoutMs, fromIp) > 0;
 }
 
 void UdpSocket::close()
@@ -315,7 +327,9 @@ long long ViscaClient::sendRaw(const Bytes &payload, PayloadType type)
 			data = payload;
 		}
 	}
-	if (!s->send(data))
+	// Já desconectada: falha de envio é esperada e não muda o estado (senão ele ficaria alternando
+	// Erro/Desconectada, repetindo a parada de segurança e o aviso no painel a cada volta).
+	if (!s->send(data) && state_.load() != LinkState::Desconectado)
 		setState(LinkState::Erro, "o envio para a câmera falhou");
 	return seq;
 }
@@ -369,6 +383,14 @@ void ViscaClient::handle(const Bytes &buf)
 
 void ViscaClient::recvLoop(std::shared_ptr<UdpSocket> s, int gen)
 {
+	perf::ThreadScope ts("PTZ rede rx");
+	auto pauseMs = [&](int ms) {
+		std::unique_lock<std::mutex> sl(stopMu_);
+		stopCv_.wait_for(sl, std::chrono::milliseconds(ms),
+				 [&] { return !running_.load() || gen != gen_.load(); });
+	};
+	Bytes buf;
+	buf.reserve(64);
 	while (running_ && gen == gen_.load()) {
 		std::shared_ptr<UdpSocket> cur;
 		{
@@ -376,16 +398,20 @@ void ViscaClient::recvLoop(std::shared_ptr<UdpSocket> s, int gen)
 			cur = sock_;
 		}
 		if (!cur) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			pauseMs(100);
 			continue;
 		}
 		s = cur;
-		Bytes buf;
-		if (s->receive(buf, 200)) {
+		// Espera bloqueada (sem gastar CPU) até chegar resposta; acorda a cada 500 ms só para ver se deve sair.
+		int r = s->receiveEx(buf, 500);
+		if (r > 0) {
 			try {
 				handle(buf);
 			} catch (...) {
 			}
+		} else if (r < 0) {
+			// Erro de rede (câmera desligada, cabo solto, socket trocado): não tentar de novo na hora.
+			pauseMs(100);
 		}
 	}
 }
@@ -427,16 +453,19 @@ void ViscaClient::healthLoop(int gen)
 		return !stopCv_.wait_for(sl, std::chrono::milliseconds(ms),
 					 [&] { return !running_.load() || gen != gen_.load(); });
 	};
+	perf::ThreadScope ts("PTZ rede saúde");
 	if (!sleepFor(800))
 		return;
 	while (running_ && gen == gen_.load()) {
-		int pause = 3000;
+		int pause = healthIntervalMs_.load();
 		Camera cam;
 		{
 			std::lock_guard<std::mutex> g(mu_);
 			cam = cam_;
 		}
-		if (cam.healthCheck) {
+		if (cam.healthCheck && state_.load() == LinkState::Conectado && monoNow() - lastRx_.load() < 2.5) {
+			// a câmera respondeu há pouco (respostas de comandos/consultas): está viva, não precisa perguntar
+		} else if (cam.healthCheck) {
 			double start = monoNow();
 			Response r;
 			bool ok = inquire(visca::versionInquiry(cam.viscaAddress), 1200, r);
@@ -452,8 +481,8 @@ void ViscaClient::healthLoop(int gen)
 				if (f >= 2 && f % 2 == 0) {
 					std::string err;
 					std::lock_guard<std::mutex> g(mu_);
-					if (sock_)
-						sock_->close();
+					// sem fechar à força: a thread de recepção ainda pode estar esperando nele;
+					// o socket antigo fecha sozinho quando ela soltar a referência
 					sock_.reset();
 					openSocket(err); // o endereço local do PC pode ter mudado
 				}
@@ -503,8 +532,11 @@ std::vector<std::string> onvifProbe(int timeoutMs)
 			break;
 		Bytes buf;
 		std::string from;
-		if (s.receive(buf, left, &from) && !from.empty() && seen.insert(from).second)
+		int r = s.receiveEx(buf, left, &from);
+		if (r > 0 && !from.empty() && seen.insert(from).second)
 			ips.push_back(from);
+		else if (r < 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(50)); // erro de rede: não girar até o fim do prazo
 	}
 	return ips;
 }

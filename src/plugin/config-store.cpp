@@ -220,7 +220,12 @@ Settings settingsFromJson(const QJsonObject &root)
 	return s;
 }
 
-bool saveSettingsFile(const Settings &s, const QString &path, QString *error)
+QByteArray settingsBytes(const Settings &s)
+{
+	return QJsonDocument(settingsToJson(s)).toJson(QJsonDocument::Indented);
+}
+
+bool writeSettingsBytes(const QByteArray &data, const QString &path, QString *error)
 {
 	QDir().mkpath(QFileInfo(path).absolutePath());
 	if (QFile::exists(path)) {
@@ -233,13 +238,18 @@ bool saveSettingsFile(const Settings &s, const QString &path, QString *error)
 			*error = f.errorString();
 		return false;
 	}
-	f.write(QJsonDocument(settingsToJson(s)).toJson(QJsonDocument::Indented));
+	f.write(data);
 	if (!f.commit()) {
 		if (error)
 			*error = f.errorString();
 		return false;
 	}
 	return true;
+}
+
+bool saveSettingsFile(const Settings &s, const QString &path, QString *error)
+{
+	return writeSettingsBytes(settingsBytes(s), path, error);
 }
 
 static bool tryLoad(const QString &path, Settings &out)

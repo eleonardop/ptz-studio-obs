@@ -4,7 +4,10 @@
 #include "config-store.hpp"
 #include "plugin-state.hpp"
 
+#include "../core/perf.hpp"
+
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -292,9 +295,10 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 
 	buildIcons();
 	rebuild();
-	timer_.setInterval(100);
+	// 5 atualizações por segundo, só com o painel visível (hide/show ligam e desligam o timer).
+	// Nada é redesenhado se o estado não mudou.
+	timer_.setInterval(200);
 	connect(&timer_, &QTimer::timeout, this, &PtzDock::refresh);
-	timer_.start();
 }
 
 PtzDock::~PtzDock()
@@ -320,7 +324,15 @@ void PtzDock::changeEvent(QEvent *e)
 void PtzDock::hideEvent(QHideEvent *e)
 {
 	releaseAll(); // painel escondido no meio de um clique: a câmera nunca fica andando
+	timer_.stop(); // painel fechado/escondido atrás de outra aba: zero trabalho na tela do OBS
 	QWidget::hideEvent(e);
+}
+
+void PtzDock::showEvent(QShowEvent *e)
+{
+	QWidget::showEvent(e);
+	refresh();
+	timer_.start();
 }
 
 void PtzDock::releaseAll()
@@ -341,24 +353,41 @@ void PtzDock::applySpeed()
 	PluginState::get().apply(s);
 }
 
+// Chamado quando as configurações mudam. Só refaz o que realmente mudou: mexer na velocidade, por exemplo,
+// não recria a lista de câmeras nem os botões de preset.
 void PtzDock::rebuild()
 {
 	updating_ = true;
 	const Settings &s = PluginState::get().settings();
-	camCombo_->clear();
-	int sel = 0;
-	for (size_t i = 0; i < s.cameras.size(); i++) {
-		camCombo_->addItem(qs(s.cameras[i].name), qs(s.cameras[i].id));
-		if (s.cameras[i].id == s.activeCameraId)
-			sel = (int)i;
+	QString camSig;
+	for (auto &c : s.cameras)
+		camSig += qs(c.id) + '\x1f' + qs(c.name) + '\x1e';
+	if (camSig != camSig_) {
+		camSig_ = camSig;
+		camCombo_->clear();
+		for (auto &c : s.cameras)
+			camCombo_->addItem(qs(c.name), qs(c.id));
 	}
-	camCombo_->setCurrentIndex(sel);
-	ptSpeed_->setValue(s.motion.panTiltSpeedPercent);
-	zoomSpeed_->setValue(s.motion.zoomSpeedPercent);
+	int sel = camCombo_->findData(qs(s.activeCameraId));
+	if (sel >= 0 && sel != camCombo_->currentIndex())
+		camCombo_->setCurrentIndex(sel);
+	if (ptSpeed_->value() != s.motion.panTiltSpeedPercent)
+		ptSpeed_->setValue(s.motion.panTiltSpeedPercent);
+	if (zoomSpeed_->value() != s.motion.zoomSpeedPercent)
+		zoomSpeed_->setValue(s.motion.zoomSpeedPercent);
 	ptLbl_->setText(QString("%1%").arg(ptSpeed_->value()));
 	zoomLbl_->setText(QString("%1%").arg(zoomSpeed_->value()));
 	updating_ = false;
-	rebuildPresets();
+
+	auto *cam = s.activeCamera();
+	QString presetSig = QString("%1|%2|%3|").arg(cam ? qs(cam->id) : QString()).arg(s.presetButtons).arg(cam ? cam->presetSlotMax : 0);
+	if (cam)
+		for (int i = 1; i <= s.presetButtons; i++)
+			presetSig += qs(s.presetName(cam->id, i)) + '\x1f';
+	if (presetSig != presetSig_) {
+		presetSig_ = presetSig;
+		rebuildPresets();
+	}
 }
 
 void PtzDock::rebuildPresets()
@@ -444,9 +473,22 @@ void PtzDock::presetMenu(int slot, const QPoint &globalPos)
 
 void PtzDock::refresh()
 {
+	if (window() && window()->isMinimized())
+		return; // OBS minimizado: ninguém está vendo
+	QElapsedTimer cost;
+	cost.start();
 	auto &e = PluginState::get().engine();
 	EngineStatus st = e.status();
 	const Settings &s = PluginState::get().settings();
+	// câmera trocada pelo controle/atalho: acompanha na lista sem reaplicar nada
+	if (!st.cameraId.empty() && camCombo_->currentData().toString() != qs(st.cameraId)) {
+		int i = camCombo_->findData(qs(st.cameraId));
+		if (i >= 0) {
+			updating_ = true;
+			camCombo_->setCurrentIndex(i);
+			updating_ = false;
+		}
+	}
 
 	QString color = "#777";
 	switch (st.link) {
@@ -463,9 +505,17 @@ void PtzDock::refresh()
 		color = "#c62828";
 		break;
 	}
-	linkDot_->setStyleSheet(QString("QLabel{background:%1;border-radius:7px;}").arg(color));
-	linkDot_->setToolTip(QString("%1 – %2").arg(QString::fromUtf8(linkStateName(st.link))).arg(qs(st.linkDetail)));
-	liveBadge_->setVisible(s.liveWarning && st.live);
+	// setStyleSheet refaz o estilo do widget: só quando a cor muda de verdade
+	if (color != dotColor_) {
+		dotColor_ = color;
+		linkDot_->setStyleSheet(QString("QLabel{background:%1;border-radius:7px;}").arg(color));
+	}
+	QString tip = QString("%1 – %2").arg(QString::fromUtf8(linkStateName(st.link))).arg(qs(st.linkDetail));
+	if (tip != linkDot_->toolTip())
+		linkDot_->setToolTip(tip);
+	bool badge = s.liveWarning && st.live;
+	if (badge != liveBadge_->isVisible())
+		liveBadge_->setVisible(badge);
 
 	QString line = QString::fromUtf8(linkStateName(st.link));
 	if (st.link == LinkState::Conectado && st.rttMs >= 0)
@@ -483,14 +533,16 @@ void PtzDock::refresh()
 				.arg((int)(st.holdProgress * 100));
 	if (st.live && s.liveLimitSpeed)
 		line += QString("\nNo ar: velocidade limitada a %1%").arg(s.liveSpeedPercent);
-	status_->setText(line);
+	if (line != status_->text())
+		status_->setText(line);
 
 	if (st.zoomFraction >= 0) {
 		QString z = QString("%1%").arg((int)std::lround(st.zoomFraction * 100));
 		if (s.motion.reducePanTiltWithZoom && st.panTiltZoomFactor < 0.995)
 			z += QString("\nP/T ×%1").arg(st.panTiltZoomFactor, 0, 'f', 2);
-		zoomInfo_->setText(z);
-	} else {
+		if (z != zoomInfo_->text())
+			zoomInfo_->setText(z);
+	} else if (zoomInfo_->text() != "—") {
 		zoomInfo_->setText("—");
 	}
 
@@ -499,6 +551,7 @@ void PtzDock::refresh()
 		msg_->setText(qs(msgs.back()));
 		msgClear_.start();
 	}
+	perf::addUiSeconds(cost.nsecsElapsed() / 1e9);
 }
 
 } // namespace ptz

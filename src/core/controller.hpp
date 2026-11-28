@@ -64,6 +64,8 @@ public:
 	int sentTilt() const { return sentTilt_.load(); }
 	int sentZoom() const { return sentZoom_.load(); }
 	bool moving() const { return sentPan_ || sentTilt_ || sentZoom_; }
+	// Precisa de ciclo rápido: em movimento, reforçando a parada ou esperando confirmação da câmera.
+	bool needsFastTick() const;
 	bool waitingNeutral() const;
 	std::string traveling(double now) const;
 	std::optional<Source> inControl() const;
