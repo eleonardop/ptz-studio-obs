@@ -172,7 +172,12 @@ void SettingsDialog::applyNow()
 	{
 		// o painel pode ter mudado isto enquanto a janela estava aberta
 		const Settings &cur = PluginState::get().settings();
+		// presets: os da lista do painel valem; câmeras novas criadas aqui trazem os seus
+		auto mine = s_.presetNames;
 		s_.presetNames = cur.presetNames;
+		for (auto &p : mine)
+			if (!cur.findCamera(p.cameraId))
+				s_.presetNames.push_back(p);
 		if (s_.findCamera(cur.activeCameraId))
 			s_.activeCameraId = cur.activeCameraId;
 	}
@@ -270,6 +275,7 @@ QWidget *SettingsDialog::buildCameras()
 		c.id = newId();
 		c.name = ss(QString("Câmera %1").arg(s_.cameras.size() + 1));
 		s_.cameras.push_back(c);
+		s_.seedPresets(c.id, 4);
 		camIdx_ = -1;
 		refreshCamList();
 		camList_->setCurrentRow((int)s_.cameras.size() - 1);
@@ -307,6 +313,7 @@ QWidget *SettingsDialog::buildCameras()
 		c.port = it->data(Qt::UserRole + 1).toInt();
 		c.transport = it->data(Qt::UserRole + 2).toInt() == 1 ? Transport::ViscaOverIp : Transport::UdpPuro;
 		s_.cameras.push_back(c);
+		s_.seedPresets(c.id, 4);
 		camIdx_ = -1;
 		refreshCamList();
 		camList_->setCurrentRow((int)s_.cameras.size() - 1);
@@ -557,7 +564,8 @@ QWidget *SettingsDialog::buildController()
 	mv->addWidget(detectLbl_);
 	mv->addWidget(hint("Para cada linha: selecione e clique em \"Detectar entrada\", depois aperte o botão no "
 			   "controle. Gatilhos (LT/RT) aparecem como \"Eixo Z (+)\" e \"Eixo Z (−)\"; ligados a Zoom, a "
-			   "velocidade acompanha a pressão do gatilho."));
+			   "velocidade acompanha a pressão do gatilho. Parâmetro: número do preset, ou % nas funções de "
+			   "velocidade (passo de +/−, ou o valor exato em \"Definir velocidade\")."));
 	v->addWidget(mg, 1);
 
 	connect(addRow, &QPushButton::clicked, this, [this] {
@@ -883,11 +891,6 @@ QWidget *SettingsDialog::buildScenes()
 			"como no ar quando essa fonte aparece no Programa."));
 	v->addWidget(lg);
 
-	auto *pg = new QGroupBox("Painel", w);
-	auto *pf = new QFormLayout(pg);
-	presetButtons_ = spin(4, 32, 12);
-	pf->addRow("Botões de preset no painel:", presetButtons_);
-	v->addWidget(pg);
 
 	connect(add, &QPushButton::clicked, this, [this] {
 		ScenePreset sp;
@@ -997,7 +1000,6 @@ void SettingsDialog::loadAll()
 	liveWarn_->setChecked(s_.liveWarning);
 	liveLimit_->setChecked(s_.liveLimitSpeed);
 	livePercent_->setValue(s_.liveSpeedPercent);
-	presetButtons_->setValue(s_.presetButtons);
 }
 
 void SettingsDialog::storeAll()
@@ -1029,7 +1031,6 @@ void SettingsDialog::storeAll()
 	s_.liveWarning = liveWarn_->isChecked();
 	s_.liveLimitSpeed = liveLimit_->isChecked();
 	s_.liveSpeedPercent = livePercent_->value();
-	s_.presetButtons = presetButtons_->value();
 }
 
 // ---------------------------------------------------------------- abrir

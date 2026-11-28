@@ -12,9 +12,9 @@ LJ510-30X-N).
 ## 1. Instalação
 
 1. Feche o OBS Studio.
-2. Execute `PTZ-Studio-OBS-Instalador-1.0.0.exe` e siga o assistente (ele pede permissão de administrador).
-3. Abra o OBS. O painel **PTZ Studio** aparece em **Docks** (menu superior). Se não aparecer, marque
-   **Docks > PTZ Studio**.
+2. Execute `PTZ-Studio-OBS-Instalador-1.1.0.exe` e siga o assistente (ele pede permissão de administrador).
+3. Abra o OBS. Em **Docks** (menu superior) marque **PTZ Studio** e **PTZ Presets** e arraste os dois para onde
+   quiser (ver a seção 3).
 
 O plug-in fica em `C:\ProgramData\obs-studio\plugins\ptz-studio-obs`. As configurações ficam em
 `%APPDATA%\obs-studio\plugin_config\ptz-studio-obs\config.json` (com uma cópia de segurança `config.json.bak`).
@@ -47,28 +47,56 @@ Clique em **Aplicar**. A bolinha no painel fica **verde** quando a câmera respo
 
 ---
 
-## 3. O painel
+## 3. Os painéis
+
+São dois docks: **PTZ Studio** (controle da câmera) e **PTZ Presets** (lista de presets). Cada um pode ficar onde você
+quiser, ou ser fechado.
+
+### Formato automático
+
+O **PTZ Studio** muda de formato sozinho conforme o lugar onde você encaixa o dock:
+
+* **Embaixo (ou em cima)**, junto de Cenas/Fontes/Mixer: **deitado**, em colunas, com ~190 px de altura. No Modo
+  Estúdio é a posição que menos diminui a Prévia e o Programa.
+* **Na lateral**: **em pé**, com ~280 px de largura.
+* **Solto (flutuando)**: segue o formato da janela.
+
+### PTZ Studio
 
 | Parte | O que faz |
 |---|---|
-| Bolinha colorida | Verde: conectada · Amarela: conectando · Laranja: falhou uma verificação · Vermelha: sem resposta |
-| Lista de câmeras | Escolhe qual câmera o painel e o controle comandam |
-| **NO AR** (vermelho) | A câmera controlada está no Programa do OBS |
+| Botões de câmera (no topo) | Um clique escolhe a câmera que o painel, o controle e os atalhos comandam. A **azul** é a controlada agora |
+| Bolinha no botão da câmera | Verde: conectada · Amarela: conectando · Laranja: falhou uma verificação · Vermelha: sem resposta |
+| **AR** (vermelho) no botão | Essa câmera está no Programa do OBS (no ar) |
+| ⚙ | Configurações |
 | 8 setas | Segure para mover; solte para parar. As diagonais movem os dois eixos |
 | Casinha (centro) | Posição inicial (Home) |
 | Zoom + / − | Segure para aproximar/afastar |
-| Pan/Tilt e Zoom (%) | Velocidade de 1% a 100% (fica gravada) |
-| Foco − / Foco + | Ajuste manual do foco (segure) |
-| AF | Liga/desliga o foco automático |
-| Focar | Foco de um toque: a câmera foca uma vez e mantém |
-| Brilho − / + e Exp − / + | Imagem da câmera (segure para repetir) |
-| Presets | Clique: aciona. Botão direito: acionar, gravar a posição atual ou renomear |
-| Gravar posição no próximo preset clicado | Liga o modo de gravação: o próximo preset clicado recebe a posição atual (com confirmação) |
+| Velocidade P/T e Zoom | De 1% a 100% (fica gravada). Também dá para mudar pelo controle (seção 4) |
+| Quadro **Foco**: − / + | Ajuste manual do foco (segure) |
+| Quadro **Foco**: AF / Focar | Liga/desliga o foco automático · foco de um toque (foca uma vez e mantém) |
+| Quadro **Imagem**: ☀− / ☀+ e E− / E+ | Brilho e exposição da câmera (segure para repetir) |
 
-Embaixo aparecem o estado da conexão, o controle conectado e avisos (por exemplo "Indo para preset 3...").
+O quadro de Foco e Imagem fica separado das velocidades de propósito, para evitar cliques sem querer.
 
-O número embaixo do zoom é a posição do zoom lida da câmera. Quando a redução de velocidade pelo zoom está agindo,
-aparece também **P/T ×0,45** (quanto da velocidade de Pan/Tilt sobrou).
+Embaixo das velocidades aparecem o estado da conexão, o controle e avisos (por exemplo "Indo para preset 3...").
+"Z 50%" é a posição do zoom lida da câmera; **P/T ×0,45** aparece quando a redução de velocidade pelo zoom está agindo.
+
+### PTZ Presets
+
+A lista mostra os presets da câmera escolhida (cada câmera tem a sua lista).
+
+| Ação | Como |
+|---|---|
+| **Acionar** um preset | **Duplo clique** na linha |
+| Selecionar | Um clique (só seleciona: a câmera não se move) |
+| **+ Novo** | Cria um preset no próximo número livre, já com a posição atual da câmera, e pede o nome |
+| **Gravar** | Grava a posição atual no preset selecionado (com confirmação) |
+| **Renomear** | Muda o nome do preset selecionado |
+| **−** | Tira o preset selecionado da lista (a posição continua guardada na câmera) |
+| Botão direito | As mesmas opções |
+
+O último preset acionado pelo painel fica em **negrito**.
 
 ---
 
@@ -90,6 +118,22 @@ O controle funciona por USB ou Bluetooth, no modo Windows (Xbox). O plug-in proc
 | A | Focar agora (1 toque) |
 | Direcional ↑ → ↓ ← | Presets 1, 2, 3, 4 |
 | Menu | Próxima câmera |
+
+### Velocidade pelo controle
+
+Na lista **Função** do mapeamento existem estas funções, que vêm **sem botão definido**: você escolhe o botão ou a
+combinação com **Detectar entrada** e **Detectar combinação**.
+
+| Função | Parâmetro |
+|---|---|
+| Velocidade Pan/Tilt + / − | Passo em % (0 = 10%) |
+| Velocidade do zoom + / − | Passo em % (0 = 10%) |
+| Definir velocidade Pan/Tilt | O valor exato em % (ex.: 30) |
+| Definir velocidade do zoom | O valor exato em % |
+
+Com "Definir velocidade" você monta seus níveis: por exemplo, um botão em 30%, outro em 60% e outro em 90%. Uma boa
+prática é usar uma **combinação** (segurar um botão e apertar outro), para um toque sem querer não mudar a
+velocidade no meio do culto. A barra de velocidade do painel acompanha, e a nova velocidade fica gravada.
 
 ### Mapear um botão
 
@@ -169,6 +213,7 @@ Em **Arquivo > Configurações > Teclas de atalho**, procure por "PTZ Studio":
 
 * Pan esquerda/direita, Tilt cima/baixo, Zoom aproximar/afastar, Foco próximo/distante (segurar);
 * Home, Parar movimentos, Próxima câmera, Câmera anterior, Focar agora, Alternar foco automático;
+* Velocidade Pan/Tilt +10% / −10% e Velocidade do zoom +10% / −10%;
 * Acionar preset 1 a 16.
 
 O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
@@ -179,7 +224,7 @@ O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 
 | Sintoma | O que fazer |
 |---|---|
-| Painel não aparece | Menu **Docks > PTZ Studio**. Confira no **Ajuda > Arquivos de log** se aparece "PTZ Studio carregado" |
+| Painel não aparece | Menu **Docks > PTZ Studio** (e **PTZ Presets**). Confira no **Ajuda > Arquivos de log** se aparece "PTZ Studio carregado" |
 | Bolinha vermelha | Confira o IP, se o PC e a câmera estão na mesma rede e use **Descobrir porta e protocolo** |
 | Câmera não se move, mas a bolinha está verde | Confira a porta/protocolo e o **Endereço VISCA** (normalmente 1) |
 | "Solte o analógico para mover de novo" | Depois de um preset ou de uma parada de segurança, volte o analógico ao centro |

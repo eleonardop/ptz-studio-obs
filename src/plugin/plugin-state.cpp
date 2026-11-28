@@ -127,17 +127,29 @@ void PluginState::saveNow()
 	});
 }
 
+const Settings &PluginState::settings()
+{
+	if (syncFromEngine())
+		QTimer::singleShot(0, this, [this] { emit settingsChanged(); });
+	return settings_;
+}
+
+// Velocidade ou câmera ativa mudadas pelo controle/atalho: copia do motor e agenda a gravação.
+bool PluginState::syncFromEngine()
+{
+	if (!started_ || !engine_->takeSettingsDirty())
+		return false;
+	settings_ = *engine_->settings();
+	saveTimer_.start();
+	return true;
+}
+
 void PluginState::poll()
 {
 	QElapsedTimer cost;
 	cost.start();
-	// câmera trocada pelo controle ou atalho
-	std::string id;
-	if (engine_->takeActiveCameraChanged(id) && id != settings_.activeCameraId) {
-		settings_.activeCameraId = id;
-		saveTimer_.start();
+	if (syncFromEngine())
 		emit settingsChanged();
-	}
 	refreshLive();
 	perf::addUiSeconds(cost.nsecsElapsed() / 1e9);
 }

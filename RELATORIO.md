@@ -1,4 +1,4 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.0.1)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.1.0)
 
 ## 1. O que foi feito
 
@@ -7,7 +7,9 @@ Um plug-in nativo do OBS Studio (C++ com Qt 6, igual aos plug-ins oficiais) que 
 
 | Pedido | Onde está |
 |---|---|
-| Painel no OBS com as 8 setas e Home no centro (sem joystick virtual) | `src/plugin/ptz-dock.cpp` |
+| Painel no OBS com as 8 setas e Home no centro (sem joystick virtual); deitado embaixo, em pé na lateral; câmeras em botões | `src/plugin/ptz-dock.cpp` (`PtzDock`) |
+| Presets em lista de texto (duplo clique aciona; + Novo, Gravar, Renomear, tirar da lista) | `src/plugin/ptz-dock.cpp` (`PtzPresetsDock`) |
+| Velocidade pelo controle/atalho (passo ou valor exato, botão escolhido pelo usuário) | `src/core/engine.cpp` (`adjustSpeed`) |
 | Pesquisa das câmeras (ONVIF na rede + teste de porta/protocolo) | `src/core/net.cpp` (`discovery`), aba Câmeras |
 | Protocolos: VISCA por UDP puro e VISCA over IP (cabeçalho Sony, número de sequência) | `src/core/visca.cpp`, `net.cpp` |
 | Controles graduais: zona morta, curva, velocidade mín./máx., aceleração e desaceleração | `src/core/motion.cpp` |
@@ -45,7 +47,7 @@ reenvio de presets, "segurar para confirmar" no Home e no Gravar preset.
 
 ## 2. Testes automáticos (rodam a cada envio ao GitHub)
 
-**Lógica (Linux e Windows), 17 testes, 57 verificações, todos aprovados:**
+**Lógica (Linux e Windows), 21 testes, 87 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets e funções de velocidade):
 
 * bytes VISCA de pan/tilt/zoom/preset/Home, cabeçalho do VISCA over IP e leitura das respostas;
 * analógico para a direita move só o Pan; ao soltar, a parada sai no mesmo ciclo e é reforçada e depois termina;
@@ -93,6 +95,11 @@ Nenhum destes foi simulado ou dado como aprovado. Eles precisam ser feitos no PC
 | 15 | Controle em segundo plano | Usar o controle com outra janela em primeiro plano | O controle continua funcionando |
 | 16 | Queda de rede | Tirar o cabo da câmera com ela em movimento | A câmera para; a bolinha fica vermelha e volta sozinha |
 | 17 | Fechar o OBS com a câmera movendo | Fechar o OBS segurando uma seta/analógico | A câmera recebe a parada |
+| 18 | Formato do painel | Arrastar o "PTZ Studio" para a faixa de baixo e depois para a lateral | Deitado embaixo, em pé na lateral |
+| 19 | Lista de presets | Um clique numa linha; depois duplo clique | Um clique só seleciona; duplo clique move a câmera |
+| 20 | + Novo / Gravar / Renomear / − | Criar, regravar, renomear e tirar um preset | Lista atualizada; a câmera grava a posição |
+| 21 | Velocidade pelo controle | Mapear "Velocidade Pan/Tilt +" num botão (ou combinação) e apertar | A barra do painel sobe 10% e a câmera fica mais rápida |
+| 22 | Configuração antiga | Instalar sobre a 1.0.x | Os presets 1 a 12 viram a lista, com os nomes que já tinham |
 
 ## 4. Limitações conhecidas
 

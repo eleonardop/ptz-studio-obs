@@ -26,7 +26,9 @@ public:
 	static void destroy();
 
 	Engine &engine() { return *engine_; }
-	const Settings &settings() const { return settings_; }
+	// Configurações atuais. Antes de devolver, copia o que o motor mudou sozinho
+	// (velocidade ou câmera trocada pelo controle/atalho), para nenhuma tela trabalhar com valor velho.
+	const Settings &settings();
 
 	void load(const QString &configPath);
 	void start(void *mainWindowHandle);
@@ -46,6 +48,7 @@ signals:
 private:
 	PluginState();
 	void poll(); // ao vivo + câmera trocada pelo controle
+	bool syncFromEngine();
 	bool cameraLive(const std::string &cameraId) const;
 
 	std::unique_ptr<Engine> engine_;

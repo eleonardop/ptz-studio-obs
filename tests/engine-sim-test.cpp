@@ -189,6 +189,22 @@ int main()
 	std::this_thread::sleep_for(200ms);
 	CHECK(cam.count([](const Bytes &b) { return b.size() == 7 && b[3] == 0x3F && b[4] == 0x02 && b[5] == 5; }) == 1);
 
+	std::printf("Velocidade pelo controle/atalho:\n");
+	{
+		int before = e.settings()->motion.panTiltSpeedPercent;
+		e.takeSettingsDirty();
+		e.adjustSpeed(false, 10);
+		CHECK(e.settings()->motion.panTiltSpeedPercent == std::min(100, before + 10));
+		CHECK(e.takeSettingsDirty()); // a tela fica sabendo para gravar
+		e.adjustSpeed(false, 0, 30);
+		CHECK(e.settings()->motion.panTiltSpeedPercent == 30);
+		e.adjustSpeed(true, 500);
+		CHECK(e.settings()->motion.zoomSpeedPercent == 100); // nunca passa de 100
+		e.adjustSpeed(true, -500);
+		CHECK(e.settings()->motion.zoomSpeedPercent == 1); // nem fica abaixo de 1
+		e.adjustSpeed(false, 0, before);
+	}
+
 	// ---- o ciclo adaptativo não pode atrasar a partida nem a parada ----
 	std::printf("Resposta com o ciclo em repouso (sem controle, ciclo dormindo):\n");
 	std::this_thread::sleep_for(7s); // passa do reforço da parada: ciclo no modo mais lento

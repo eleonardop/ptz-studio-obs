@@ -53,7 +53,7 @@ struct Hotkey {
 	obs_hotkey_id hid = OBS_INVALID_HOTKEY_ID;
 };
 
-enum { kHome = 1, kStop, kNextCam, kPrevCam, kOnePush, kAutoFocus };
+enum { kHome = 1, kStop, kNextCam, kPrevCam, kOnePush, kAutoFocus, kVelPtMais, kVelPtMenos, kVelZoomMais, kVelZoomMenos };
 
 std::vector<Hotkey> &hotkeys()
 {
@@ -100,6 +100,18 @@ void hotkeyCb(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 		g_afOn = !g_afOn;
 		e.autoFocus(g_afOn);
 		break;
+	case kVelPtMais:
+		e.adjustSpeed(false, 10);
+		break;
+	case kVelPtMenos:
+		e.adjustSpeed(false, -10);
+		break;
+	case kVelZoomMais:
+		e.adjustSpeed(true, 10);
+		break;
+	case kVelZoomMenos:
+		e.adjustSpeed(true, -10);
+		break;
 	default:
 		break;
 	}
@@ -132,6 +144,10 @@ void registerHotkeys()
 	v.push_back({"ptz_studio.prev_camera", "PTZ Studio: Câmera anterior", 1, kPrevCam});
 	v.push_back({"ptz_studio.one_push", "PTZ Studio: Focar agora (1 toque)", 1, kOnePush});
 	v.push_back({"ptz_studio.autofocus", "PTZ Studio: Alternar foco automático", 1, kAutoFocus});
+	v.push_back({"ptz_studio.speed_pt_up", "PTZ Studio: Velocidade Pan/Tilt +10%", 1, kVelPtMais});
+	v.push_back({"ptz_studio.speed_pt_down", "PTZ Studio: Velocidade Pan/Tilt −10%", 1, kVelPtMenos});
+	v.push_back({"ptz_studio.speed_zoom_up", "PTZ Studio: Velocidade do zoom +10%", 1, kVelZoomMais});
+	v.push_back({"ptz_studio.speed_zoom_down", "PTZ Studio: Velocidade do zoom −10%", 1, kVelZoomMenos});
 	static std::vector<std::string> ids, descs; // os textos precisam viver enquanto o OBS usar
 	ids.clear();
 	descs.clear();
@@ -202,6 +218,9 @@ void frontendEvent(enum obs_frontend_event event, void *)
 		auto *dock = new PtzDock(main);
 		if (!obs_frontend_add_dock_by_id("ptz-studio-obs-dock", "PTZ Studio", dock))
 			obs_log(LOG_WARNING, "não foi possível criar o painel");
+		auto *presets = new PtzPresetsDock(main);
+		if (!obs_frontend_add_dock_by_id("ptz-studio-obs-presets", "PTZ Presets", presets))
+			obs_log(LOG_WARNING, "não foi possível criar o painel de presets");
 		PluginState::get().start(obs_frontend_get_main_window_handle());
 		g_loaded = true;
 		break;

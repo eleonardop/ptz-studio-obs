@@ -35,6 +35,12 @@ enum class Action {
 	ExposicaoMenos,
 	ProximaCamera,
 	CameraAnterior,
+	VelPanTiltMais,     // parâmetro = passo em % (0 = 10)
+	VelPanTiltMenos,
+	VelZoomMais,
+	VelZoomMenos,
+	DefinirVelPanTilt,  // parâmetro = % exata
+	DefinirVelZoom,
 	Count
 };
 
@@ -137,6 +143,7 @@ struct ScenePreset {
 	bool onPreview = true; // verdadeiro: ao entrar na Prévia (Modo Estúdio). Falso: ao entrar no Programa
 };
 
+// Um preset da lista de uma câmera (o nome pode ficar vazio: aparece como "Preset N").
 struct PresetName {
 	std::string cameraId;
 	int slot = 0;
@@ -151,8 +158,8 @@ struct Settings {
 	std::vector<Binding> bindings;
 	std::string joystickName; // controle preferido (vazio = primeiro GameSir, senão o primeiro)
 	bool joystickEnabled = true;
-	std::vector<PresetName> presetNames;
-	int presetButtons = 12; // quantidade de botões de preset no painel
+	std::vector<PresetName> presetNames; // lista de presets de cada câmera
+	int presetButtons = 12;              // só para migrar configurações da versão 1.0 (12 botões)
 	std::vector<ScenePreset> scenePresets;
 	bool scenePresetsEnabled = true;
 	bool liveWarning = true;
@@ -165,6 +172,13 @@ struct Settings {
 	const Camera *activeCamera() const;
 	const Camera *findCamera(const std::string &id) const;
 	std::string presetName(const std::string &cameraId, int slot) const;
+	// Presets da câmera em ordem de número.
+	std::vector<PresetName> presetsOf(const std::string &cameraId) const;
+	bool hasPreset(const std::string &cameraId, int slot) const;
+	// Menor número livre a partir de 1 (dentro do limite da câmera); -1 se não houver.
+	int nextFreeSlot(const std::string &cameraId) const;
+	// Cria os presets 1..n para uma câmera nova.
+	void seedPresets(const std::string &cameraId, int n);
 	static std::vector<Binding> defaultBindings();
 };
 

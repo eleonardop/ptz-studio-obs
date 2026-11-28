@@ -119,7 +119,7 @@ private:
 	QCheckBox *scenesEnabled_ = nullptr;
 	QTableWidget *sceneTable_ = nullptr;
 	QCheckBox *liveWarn_ = nullptr, *liveLimit_ = nullptr;
-	QSpinBox *livePercent_ = nullptr, *presetButtons_ = nullptr;
+	QSpinBox *livePercent_ = nullptr;
 };
 
 } // namespace ptz

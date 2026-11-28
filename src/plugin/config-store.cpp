@@ -9,6 +9,8 @@
 #include <QJsonDocument>
 #include <QSaveFile>
 
+#include <algorithm>
+
 namespace ptz {
 
 static QJsonObject axisToJson(const AxisSettings &a)
@@ -114,6 +116,7 @@ QJsonObject settingsToJson(const Settings &s)
 		names.append(o);
 	}
 	root["presetNames"] = names;
+	root["presetListVersion"] = 2; // presets como lista (v1.1)
 	root["presetButtons"] = s.presetButtons;
 
 	QJsonArray scenes;
@@ -198,10 +201,15 @@ Settings settingsFromJson(const QJsonObject &root)
 		p.cameraId = ss(o.value("cameraId").toString());
 		p.slot = o.value("slot").toInt();
 		p.name = ss(o.value("name").toString());
-		if (!p.name.empty())
-			s.presetNames.push_back(p);
+		s.presetNames.push_back(p);
 	}
 	s.presetButtons = root.value("presetButtons").toInt(s.presetButtons);
+	if (root.value("presetListVersion").toInt(1) < 2) {
+		// configuração da versão 1.0 (botões 1..N): vira uma lista com os mesmos números e nomes
+		int n = std::max(4, std::min(32, s.presetButtons));
+		for (auto &c : s.cameras)
+			s.seedPresets(c.id, n);
+	}
 	for (const auto &v : root.value("scenePresets").toArray()) {
 		QJsonObject o = v.toObject();
 		ScenePreset sp;

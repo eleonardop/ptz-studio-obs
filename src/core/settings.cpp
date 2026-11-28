@@ -33,6 +33,12 @@ const std::vector<ActionInfo> &actionCatalog()
 		{Action::ExposicaoMenos, "Exposição −", false},
 		{Action::ProximaCamera, "Próxima câmera", false},
 		{Action::CameraAnterior, "Câmera anterior", false},
+		{Action::VelPanTiltMais, "Velocidade Pan/Tilt + (passo % no parâmetro)", true},
+		{Action::VelPanTiltMenos, "Velocidade Pan/Tilt − (passo % no parâmetro)", true},
+		{Action::VelZoomMais, "Velocidade do zoom + (passo % no parâmetro)", true},
+		{Action::VelZoomMenos, "Velocidade do zoom − (passo % no parâmetro)", true},
+		{Action::DefinirVelPanTilt, "Definir velocidade Pan/Tilt (% no parâmetro)", true},
+		{Action::DefinirVelZoom, "Definir velocidade do zoom (% no parâmetro)", true},
 	};
 	return all;
 }
@@ -142,6 +148,7 @@ Settings Settings::createDefault()
 	s.cameras.push_back(c);
 	s.activeCameraId = c.id;
 	s.bindings = defaultBindings();
+	s.seedPresets(c.id, 4);
 	return s;
 }
 
@@ -203,6 +210,22 @@ void Settings::normalize()
 				      }),
 		       bindings.end());
 	presetButtons = std::clamp(presetButtons, 4, 32);
+	// lista de presets: números válidos, sem repetição, só de câmeras que existem
+	{
+		std::vector<PresetName> clean;
+		for (auto &p : presetNames) {
+			const Camera *c = findCamera(p.cameraId);
+			if (!c || p.slot < 0 || p.slot > 254)
+				continue;
+			bool dup = false;
+			for (auto &q : clean)
+				if (q.cameraId == p.cameraId && q.slot == p.slot)
+					dup = true;
+			if (!dup)
+				clean.push_back(p);
+		}
+		presetNames.swap(clean);
+	}
 	liveSpeedPercent = std::clamp(liveSpeedPercent, 10, 100);
 	holdMs = std::clamp(holdMs, 0, 3000);
 }
@@ -219,6 +242,41 @@ const Camera *Settings::activeCamera() const
 {
 	auto c = findCamera(activeCameraId);
 	return c ? c : (cameras.empty() ? nullptr : &cameras.front());
+}
+
+std::vector<PresetName> Settings::presetsOf(const std::string &cameraId) const
+{
+	std::vector<PresetName> v;
+	for (auto &p : presetNames)
+		if (p.cameraId == cameraId)
+			v.push_back(p);
+	std::sort(v.begin(), v.end(), [](const PresetName &a, const PresetName &b) { return a.slot < b.slot; });
+	return v;
+}
+
+bool Settings::hasPreset(const std::string &cameraId, int slot) const
+{
+	for (auto &p : presetNames)
+		if (p.cameraId == cameraId && p.slot == slot)
+			return true;
+	return false;
+}
+
+int Settings::nextFreeSlot(const std::string &cameraId) const
+{
+	const Camera *c = findCamera(cameraId);
+	int mx = c ? c->presetSlotMax : 254;
+	for (int i = 1; i <= mx; i++)
+		if (!hasPreset(cameraId, i))
+			return i;
+	return -1;
+}
+
+void Settings::seedPresets(const std::string &cameraId, int n)
+{
+	for (int i = 1; i <= n; i++)
+		if (!hasPreset(cameraId, i))
+			presetNames.push_back(PresetName{cameraId, i, ""});
 }
 
 std::string Settings::presetName(const std::string &cameraId, int slot) const

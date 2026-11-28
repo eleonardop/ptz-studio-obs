@@ -37,6 +37,13 @@ struct EngineStatus {
 	double rttMs = -1;
 };
 
+// Estado de cada câmera para os botões de câmera do painel
+struct CameraLink {
+	std::string id;
+	LinkState link = LinkState::Desconectado;
+	bool live = false;
+};
+
 struct InputView {
 	bool connected = false;
 	std::string name;
@@ -72,6 +79,8 @@ public:
 	void imageStep(bool brightness, int dir); // um passo (botão da tela)
 	void setActiveCamera(const std::string &id);
 	void cycleCamera(int dir);
+	// Velocidade pelo controle/atalho: delta em pontos (%), ou setTo > 0 para um valor exato.
+	void adjustSpeed(bool zoom, int delta, int setTo = 0);
 
 	// OBS
 	void setHotkeyHold(HotkeyHold h, bool pressed);
@@ -79,6 +88,10 @@ public:
 	void setLiveCameras(const std::set<std::string> &ids);
 
 	EngineStatus status() const;
+	std::vector<CameraLink> cameraLinks() const;
+	// Verdadeiro uma vez depois que o motor mudou as configurações sozinho
+	// (velocidade ou câmera ativa pelo controle/atalho): a tela deve copiar settings() e gravar.
+	bool takeSettingsDirty();
 	InputView inputView() const;
 	std::vector<std::string> joystickDevices() const;
 	std::vector<std::string> takeMessages();
@@ -138,6 +151,7 @@ private:
 	std::set<std::string> live_;
 	std::deque<std::string> msgs_;
 	std::string activeChanged_;
+	bool settingsDirty_ = false;
 
 	mutable std::mutex viewMu_;
 	InputView view_;

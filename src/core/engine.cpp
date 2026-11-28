@@ -257,6 +257,50 @@ void Engine::setActiveCamera(const std::string &id)
 		post("Câmera ativa: " + cam->name);
 }
 
+void Engine::adjustSpeed(bool zoom, int delta, int setTo)
+{
+	Settings s = *settings();
+	int &v = zoom ? s.motion.zoomSpeedPercent : s.motion.panTiltSpeedPercent;
+	int nv = setTo > 0 ? setTo : v + delta;
+	nv = std::max(1, std::min(100, nv));
+	const char *what = zoom ? "Velocidade do zoom: " : "Velocidade Pan/Tilt: ";
+	if (nv == v) {
+		post(std::string(what) + std::to_string(v) + "% (" + (nv >= 100 ? "no máximo" : nv <= 1 ? "no mínimo" : "sem mudança") + ")");
+		return;
+	}
+	v = nv;
+	applySettings(s);
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		settingsDirty_ = true;
+	}
+	post(std::string(what) + std::to_string(nv) + "%");
+}
+
+bool Engine::takeSettingsDirty()
+{
+	std::lock_guard<std::mutex> g(mu_);
+	bool d = settingsDirty_;
+	settingsDirty_ = false;
+	return d;
+}
+
+std::vector<CameraLink> Engine::cameraLinks() const
+{
+	std::vector<CameraLink> out;
+	std::lock_guard<std::mutex> g(mu_);
+	for (auto &c : settings_->cameras) {
+		CameraLink l;
+		l.id = c.id;
+		auto it = clients_.find(c.id);
+		if (it != clients_.end())
+			l.link = it->second->state();
+		l.live = live_.count(c.id) > 0;
+		out.push_back(l);
+	}
+	return out;
+}
+
 void Engine::cycleCamera(int dir)
 {
 	auto s = settings();
@@ -272,6 +316,7 @@ void Engine::cycleCamera(int dir)
 	setActiveCamera(id);
 	std::lock_guard<std::mutex> g(mu_);
 	activeChanged_ = id;
+	settingsDirty_ = true;
 }
 
 // ---------------------------------------------------------------- tela e OBS
@@ -459,6 +504,26 @@ void Engine::handleAction(Action a, int prm)
 		break;
 	case Action::CameraAnterior:
 		cycleCamera(-1);
+		break;
+	case Action::VelPanTiltMais:
+		adjustSpeed(false, prm > 0 ? prm : 10);
+		break;
+	case Action::VelPanTiltMenos:
+		adjustSpeed(false, -(prm > 0 ? prm : 10));
+		break;
+	case Action::VelZoomMais:
+		adjustSpeed(true, prm > 0 ? prm : 10);
+		break;
+	case Action::VelZoomMenos:
+		adjustSpeed(true, -(prm > 0 ? prm : 10));
+		break;
+	case Action::DefinirVelPanTilt:
+		if (prm > 0)
+			adjustSpeed(false, 0, prm);
+		break;
+	case Action::DefinirVelZoom:
+		if (prm > 0)
+			adjustSpeed(true, 0, prm);
 		break;
 	default:
 		break;

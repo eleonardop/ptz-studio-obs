@@ -338,6 +338,38 @@ TEST(gatilho_zoom_proporcional)
 	CHECK(r.heldZoomAnalog == 0.0);
 }
 
+TEST(lista_de_presets)
+{
+	Settings s = Settings::createDefault();
+	std::string cam = s.cameras[0].id;
+	CHECK(s.presetsOf(cam).size() == 4); // câmera nova começa com 1..4
+	CHECK(s.nextFreeSlot(cam) == 5);
+	s.presetNames.push_back(PresetName{cam, 5, "Coral"});
+	s.presetNames.push_back(PresetName{cam, 5, "repetido"});
+	s.presetNames.push_back(PresetName{"camera-que-nao-existe", 1, "x"});
+	s.normalize();
+	CHECK(s.presetsOf(cam).size() == 5);    // repetido e órfão saem
+	CHECK(s.presetName(cam, 5) == "Coral"); // o primeiro vale
+	s.presetNames.erase(s.presetNames.begin() + 1); // tira o 2 da lista
+	CHECK(s.nextFreeSlot(cam) == 2);               // o buraco é reaproveitado
+	auto v = s.presetsOf(cam);
+	CHECK(v.front().slot == 1 && v.back().slot == 5); // em ordem
+	s.cameras[0].presetSlotMax = 5;
+	s.presetNames.push_back(PresetName{cam, 2, ""});
+	CHECK(s.nextFreeSlot(cam) == -1); // sem número livre dentro do limite da câmera
+}
+
+TEST(funcoes_de_velocidade_no_catalogo)
+{
+	CHECK(actionUsesParameter(Action::VelPanTiltMais));
+	CHECK(actionUsesParameter(Action::DefinirVelZoom));
+	// sem botão definido de fábrica: o usuário escolhe
+	for (auto &b : Settings::defaultBindings())
+		CHECK(b.action != Action::VelPanTiltMais && b.action != Action::VelPanTiltMenos &&
+		      b.action != Action::VelZoomMais && b.action != Action::VelZoomMenos &&
+		      b.action != Action::DefinirVelPanTilt && b.action != Action::DefinirVelZoom);
+}
+
 TEST(configuracao_normaliza)
 {
 	Settings s = Settings::createDefault();
