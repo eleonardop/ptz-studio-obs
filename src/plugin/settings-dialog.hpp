@@ -31,6 +31,7 @@ class SettingsDialog : public QDialog {
 	Q_OBJECT
 public:
 	explicit SettingsDialog(QWidget *parent = nullptr);
+	~SettingsDialog() override; // fecha a janela = interrompe o teste de recursos (a câmera para onde está)
 
 	void showTab(int index);
 

@@ -450,6 +450,12 @@ void SettingsDialog::storeCamera(int idx)
 	c.httpPort = camHttpPort_->value();
 }
 
+SettingsDialog::~SettingsDialog()
+{
+	if (featCancel_)
+		featCancel_->store(true); // a janela fechou no meio do teste: ele para (e a câmera fica onde está)
+}
+
 // Teste de recursos: roda fora da tela (a câmera se move e pode levar até 1 minuto).
 void SettingsDialog::testFeatures()
 {
@@ -478,8 +484,9 @@ void SettingsDialog::testFeatures()
 					    .arg(slot)
 				  : QString("A câmera pode ligar o rastreamento por alguns segundos.");
 	QString warn = ls == LiveState::Desconhecido
-			       ? "Sem a \"Fonte no OBS\", o plug-in não sabe se esta câmera está no ar.\n\n"
-			       : QString();
+			       ? "Sem a \"Fonte no OBS\", o plug-in não sabe se esta câmera está no ar e NÃO consegue parar o "
+				 "teste se ela entrar no ar. Confirme só se ela não estiver em nenhuma cena do Programa.\n\n"
+			       : QString("Se a câmera entrar no ar durante o teste, ele para sozinho.\n\n");
 	if (QMessageBox::question(this, "Teste de recursos",
 				  warn + moves + "\n\nNão mexa na câmera durante o teste. Começar agora?") != QMessageBox::Yes)
 		return;
@@ -494,6 +501,11 @@ void SettingsDialog::testFeatures()
 	opt.presetSlot = slot;
 	opt.presetGradeAfter = Controller::presetGrade(s_.motion, cam, 1.0);
 	opt.cancel = cancel.get();
+	// antes de cada movimento: câmera no ar (ou que ficou sem fonte, se era conhecida) = parar o teste
+	opt.mayMove = [camId = cam.id, known = ls == LiveState::Fora] {
+		LiveInfo li = PluginState::get().engine().liveInfo(camId);
+		return !(li == LiveInfo::NoAr || (known && li == LiveInfo::Desconhecido));
+	};
 	opt.progress = [self](const std::string &m) {
 		QString t = qs(m);
 		QMetaObject::invokeMethod(qApp, [self, t] {
@@ -528,7 +540,7 @@ void SettingsDialog::testFeatures()
 		return box->yes;
 	};
 	std::string id = cam.id;
-	PluginState::get().engine().setProbing(id, true);
+	PluginState::get().engine().setProbing(id, true, cancel); // "Parar movimentos" também interrompe o teste
 	PluginState::get().runInBackground([self, cam, opt, id, cancel] {
 		FeatureReport r = probeFeatures(cam, opt);
 		QMetaObject::invokeMethod(qApp, [self, r, id, cancel] {

@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ptz {
 
@@ -44,13 +45,20 @@ public:
 	double zoomFraction() const { return zoomFraction_.load(); }
 	void setLiveFactor(double f) { liveFactor_.store(f); }
 
-	// Rastreamento por IA na câmera ativa. Enquanto ligado: nenhuma parada automática vai para a câmera
-	// (ela atrapalharia o rastreamento) e o primeiro movimento do operador (setas, analógico, zoom), um
-	// preset ou o Home desliga o rastreamento antes de mover.
-	void setTracking(bool on, const Bytes &offPacket);
+	// Rastreamento por IA na câmera ativa. Enquanto ligado (ou com o estado ainda desconhecido): nenhum
+	// REFORÇO automático de parada vai para a câmera (atrapalharia o rastreamento) e o primeiro movimento do
+	// operador (setas, analógico, zoom), um preset ou o Home desliga o rastreamento antes de mover.
+	// Ligar com o operador movendo encerra antes o movimento dele (STOP do nosso próprio comando).
+	void setTracking(bool on, const Bytes &offPacket, bool unknown = false);
 	bool tracking() const { return tracking_.load(); }
-	bool takeTrackingDropped() { return trackDropped_.exchange(false); }
-	// Teste de recursos rodando nesta câmera: sem paradas automáticas (elas cortariam a viagem medida).
+	bool trackingUnknown() const { return trackUnknown_.load(); }
+	// Câmera em que o operador acabou de desligar o rastreamento (vazio = nenhuma desde a última consulta).
+	std::string takeTrackingDropped();
+	// Quantas vezes o operador começou um movimento (o motor cancela a IA agendada quando muda).
+	long long takeovers() const { return takeovers_.load(); }
+	// Rastreamento pela página web: o primeiro movimento espera a página confirmar o "desligar" (até 2 s).
+	void releaseHold();
+	// Teste de recursos rodando nesta câmera: sem reforços automáticos (cortariam a viagem medida).
 	void setQuiet(bool on) { quiet_ = on; }
 
 	// Velocidade de ida ao preset (grau 1..24 da câmera): a da barra Preset ou, com a caixa marcada, a do
@@ -64,8 +72,14 @@ public:
 	bool recallPreset(int slot, double now);
 	bool savePreset(int slot, double now);
 	void home(double now);
+	// Parada pedida pelo sistema (troca de câmera, fechar, configuração). O STOP do movimento que o plug-in
+	// mandou sai SEMPRE; com a câmera rastreando ou em teste, sem reforços agendados.
 	void stopAll(const std::string &reason);
 	void safetyStop(const std::string &reason);
+	// "Parar movimentos" (atalho, GameSir): STOP sempre, reforços e o analógico precisa voltar ao centro.
+	void operatorStop();
+	// Conexão perdida: lembra se havia movimento nosso para mandar o STOP assim que ela voltar.
+	void linkLost(const std::string &reason);
 	void reassertStopIfIdle(double now);
 	void onResponse(const Response &r, double now);
 
@@ -77,6 +91,7 @@ public:
 	int sentTilt() const { return sentTilt_.load(); }
 	int sentZoom() const { return sentZoom_.load(); }
 	bool moving() const { return sentPan_ || sentTilt_ || sentZoom_; }
+	bool movingAny() const { return sentPan_ || sentTilt_ || sentZoom_ || sentFocus_; }
 	// Precisa de ciclo rápido: em movimento, reforçando a parada ou esperando confirmação da câmera.
 	bool needsFastTick() const;
 	bool waitingNeutral() const;
@@ -97,6 +112,7 @@ private:
 		bool due(double now);
 	};
 	struct Pending {
+		Bytes pre; // enviado junto antes do pacote (velocidade do preset): a nova tentativa manda os dois
 		Bytes packet;
 		std::string name;
 		double sent = 0;
@@ -114,8 +130,9 @@ private:
 	void applyZoom(int zoom, double now);
 	void applyFocus(int dir, double now);
 	void settle(double now);
-	void stopAllLocked(const std::string &reason);
+	bool stopAllLocked(const std::string &reason, bool explicitStop = false);
 	void safetyStopLocked(const std::string &reason);
+	void flushDeferred();
 	void servicePending(double now);
 	void resend(Pending &p, double now);
 	void consumeTrip();
@@ -158,11 +175,20 @@ private:
 	std::atomic<double> zoomFactor_{1};
 	std::atomic<double> liveFactor_{1};
 	std::atomic<bool> tracking_{false};
-	std::atomic<bool> trackDropped_{false};
+	std::atomic<bool> trackUnknown_{false}; // estado da IA da câmera ativa ainda não lido
 	std::atomic<bool> quiet_{false};
-	bool noAutoStops() const { return tracking_.load() || quiet_.load(); }
+	std::atomic<long long> takeovers_{0};
+	std::string trackDroppedId_; // sob mu_
+	// reforços automáticos (repetições, parada ao reconectar) ficam de fora com a câmera rastreando, em teste
+	// ou com o estado da IA desconhecido; o STOP de um movimento que NÓS mandamos nunca fica de fora
+	bool noAutoStops() const { return tracking_.load() || quiet_.load() || trackUnknown_.load(); }
 	Bytes trackOff_;
-	void dropTracking(const char *why);
+	void dropTracking(const char *why, double now);
+	bool holdForOff_ = false; // esperando a página web desligar a IA antes do 1º movimento
+	double holdUntil_ = -1e9;
+	std::vector<Bytes> deferred_; // preset/Home esperando o "desligar" pela página web
+	std::optional<Pending> deferredPend_;
+	bool pendingReconnectStop_ = false;
 
 	std::atomic<int> addr_{1};
 	std::atomic<double> lastTick_{0};

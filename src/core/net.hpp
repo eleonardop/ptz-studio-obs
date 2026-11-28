@@ -37,7 +37,10 @@ public:
 	bool isOpen() const;
 
 private:
-	intptr_t fd_;
+	// fechar e enviar por threads diferentes (troca de câmera com uma leitura do zoom em curso): o fechamento espera
+	// o envio terminar, e o envio nunca usa um número de socket já fechado (que o sistema poderia reaproveitar)
+	std::atomic<intptr_t> fd_;
+	std::mutex sendMu_;
 };
 
 bool parseIPv4(const std::string &ip);

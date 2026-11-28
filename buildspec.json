@@ -38,7 +38,7 @@
     },
     "name": "ptz-studio-obs",
     "displayName": "PTZ Studio para OBS",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "author": "eleonardop",
     "website": "https://github.com/eleonardop/ptz-studio-obs",
     "email": "eleonardop@users.noreply.github.com"

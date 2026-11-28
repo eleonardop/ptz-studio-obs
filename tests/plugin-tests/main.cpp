@@ -431,7 +431,10 @@ static void testDock(Cam &cam)
 	QTest::mouseRelease(right, Qt::LeftButton);
 	wait(500);
 	check(cam.trackOffs == off0 + 1 && !ai->isChecked(), "seta apertada: o rastreamento desliga e o botão apaga");
-	cam.tracking = true; // controle remoto da câmera (F3)
+	// o "desligar" do operador é conferido pela leitura (~1,6 s) e reenviado se a câmera ainda rastrear;
+	// o controle remoto da câmera (F3) vem depois dessa conferência
+	wait(2500);
+	cam.tracking = true;
 	wait(3000);
 	check(ai->isChecked(), "ligado pelo controle remoto: o botão acende sozinho");
 	QTest::mouseClick(ai, Qt::LeftButton);

@@ -70,6 +70,8 @@ void PluginState::start(void *mainWindowHandle)
 		return;
 	started_ = true;
 	engine_->start(settings_, mainWindowHandle);
+	liveSent_ = false;
+	refreshLive(); // o motor já começa sabendo quais câmeras estão no ar (ou sem saber)
 	pollTimer_.start();
 	if (signal_handler_t *sh = obs_get_signal_handler()) {
 		signal_handler_connect(sh, "source_rename", sourceRenameCb, this);
@@ -126,6 +128,7 @@ void PluginState::apply(const Settings &in)
 	saveTimer_.start();
 	if (started_) {
 		lastLive_.clear(); // fonte de vídeo da câmera pode ter mudado
+		liveSent_ = false;
 		refreshLive();
 	}
 	emit settingsChanged();
@@ -213,7 +216,7 @@ LiveState PluginState::cameraLiveState(const std::string &cameraId) const
 // e pela verificação de reserva de 1 s; só avisa o motor quando algo muda.
 void PluginState::refreshLive()
 {
-	std::set<std::string> live;
+	std::set<std::string> live, unknown;
 	std::map<std::string, LiveState> states;
 	QStringList warn;
 	std::set<std::string> previewCams; // câmeras com preset automático na Prévia
@@ -228,6 +231,7 @@ void PluginState::refreshLive()
 			live.insert(c.id);
 		if (st != LiveState::Desconhecido)
 			continue;
+		unknown.insert(c.id); // sem saber se está no ar: o motor pede confirmação como se estivesse
 		if (!c.obsSource.empty())
 			warn << QString("A fonte \"%1\" da câmera %2 não existe no OBS.").arg(qs(c.obsSource), qs(c.name));
 		else if (previewCams.count(c.id))
@@ -240,9 +244,11 @@ void PluginState::refreshLive()
 		if (!w.isEmpty())
 			obs_log(LOG_WARNING, "%s", w.toUtf8().constData());
 	}
-	if (live != lastLive_) {
+	if (live != lastLive_ || unknown != lastUnknown_ || !liveSent_) {
 		lastLive_ = live;
-		engine_->setLiveCameras(live);
+		lastUnknown_ = unknown;
+		liveSent_ = true;
+		engine_->setLiveCameras(live, unknown);
 	}
 	retryPendingScenes(states);
 }
@@ -284,13 +290,22 @@ void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool st
 		for (auto it = pendingScenes_.begin(); it != pendingScenes_.end();)
 			it = it->scene != name ? pendingScenes_.erase(it) : std::next(it);
 	}
-	for (auto &sp : settings_.scenePresets) {
-		if (sp.scene != name)
+	for (auto &sp0 : settings_.scenePresets) {
+		if (sp0.scene != name)
 			continue;
 		// "Prévia" só existe no Modo Estúdio; fora dele vale a troca do Programa.
-		bool wantPreview = sp.onPreview && studioMode;
+		bool wantPreview = sp0.onPreview && studioMode;
 		if (wantPreview != preview)
 			continue;
+		ScenePreset sp = sp0;
+		if (sp.tracking == 2) {
+			// desligar a IA é a direção segura: vai na hora, com a câmera no ar ou sem saber se está
+			engine_->setTracking(sp.cameraId, false, Engine::Ask::Cena);
+			obs_log(LOG_INFO, "cena \"%s\": desligar o rastreamento", name.c_str());
+			sp.tracking = 0;
+			if (sp.slot < 0)
+				continue;
+		}
 		if (preview) {
 			const Camera *cam = settings_.findCamera(sp.cameraId);
 			std::string camName = cam ? cam->name : std::string("câmera");
@@ -319,19 +334,20 @@ void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool st
 				continue;
 			}
 		}
-		runSceneAction(sp);
+		// no Programa a cena foi configurada para mover a câmera no ar: a IA depois do preset pode ligar no ar
+		runSceneAction(sp, !preview);
 		obs_log(LOG_INFO, "cena \"%s\": %s", name.c_str(), describeSceneAction(sp).c_str());
 	}
 }
 
 // Preset e/ou rastreamento por IA de uma cena. "Desligar" vem antes do preset; "ligar" vem depois de a
 // câmera chegar ao preset (ou na hora, se a cena não tem preset).
-void PluginState::runSceneAction(const ScenePreset &sp)
+void PluginState::runSceneAction(const ScenePreset &sp, bool onProgram)
 {
 	if (sp.tracking == 2)
 		engine_->setTracking(sp.cameraId, false, Engine::Ask::Cena);
 	if (sp.slot >= 0)
-		engine_->recallPresetOn(sp.cameraId, sp.slot, sp.tracking == 1);
+		engine_->recallPresetOn(sp.cameraId, sp.slot, sp.tracking == 1, onProgram);
 	else if (sp.tracking == 1)
 		engine_->setTracking(sp.cameraId, true, Engine::Ask::Cena);
 }

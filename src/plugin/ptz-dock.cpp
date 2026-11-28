@@ -125,9 +125,12 @@ bool askLiveConfirm(QWidget *parent, const QString &what)
 {
 	auto st = PluginState::get().engine().status();
 	QString cam = st.cameraName.empty() ? QString("A câmera") : qs(st.cameraName);
-	auto r = QMessageBox::question(parent, "Câmera no ar",
-				       QString("%1 está no ar.\n\n%2 mesmo assim? A imagem da transmissão vai se mover.")
-					       .arg(cam, what),
+	QString msg = st.live ? QString("%1 está no ar.\n\n%2 mesmo assim? A imagem da transmissão vai se mover.")
+					.arg(cam, what)
+			      : QString("O plug-in não sabe se %1 está no ar (escolha a \"Fonte no OBS\" em Configurações › "
+					"Câmeras).\n\n%2 mesmo assim? Se ela estiver no ar, a imagem da transmissão vai se mover.")
+					.arg(cam, what);
+	auto r = QMessageBox::question(parent, st.live ? "Câmera no ar" : "Câmera talvez no ar", msg,
 				       QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
 	return r == QMessageBox::Yes;
 }
@@ -731,7 +734,9 @@ void PtzDock::onAiClicked()
 		openSettingsDialog(this);
 		return;
 	}
-	bool on = !e.trackingOn("");
+	// estado desconhecido (ao abrir o OBS, câmeras sem leitura de estado): o 1º clique manda DESLIGAR
+	bool unknown = st.trackingUnknown;
+	bool on = !unknown && !e.trackingOn("");
 	aiBtn_->setChecked(!on); // o estado real vem do motor (refresh)
 	Engine::Ask ask = Engine::Ask::Normal;
 	if (on && e.needsLiveConfirm()) {
@@ -739,7 +744,10 @@ void PtzDock::onAiClicked()
 			return;
 		ask = Engine::Ask::Confirmado;
 	}
-	e.setTracking("", on, ask);
+	if (unknown)
+		e.toggleTracking(ask);
+	else
+		e.setTracking("", on, ask);
 	aiBtn_->setChecked(e.trackingOn(""));
 }
 
@@ -841,17 +849,22 @@ void PtzDock::refresh()
 	auto links = e.cameraLinks();
 	for (auto &cb : cams_) {
 		LinkState link = LinkState::Desconectado;
-		bool live = false, tracking = false;
+		bool live = false, tracking = false, scheduled = false;
 		for (auto &l : links)
 			if (l.id == cb.id) {
 				link = l.link;
 				live = l.live;
 				tracking = l.tracking;
+				scheduled = l.trackingScheduled;
 			}
 		bool active = cb.id == st.cameraId;
-		bool ai = tracking && !active; // a ativa já mostra no botão IA
-		if (ai != cb.aiOn) {
+		bool ai = (tracking || scheduled) && !active; // a ativa já mostra no botão IA
+		QString aiText = tracking ? "IA" : "IA…";
+		if (ai != cb.aiOn || (ai && cb.aiBadge->text() != aiText)) {
 			cb.aiOn = ai;
+			cb.aiBadge->setText(aiText);
+			cb.aiBadge->setToolTip(tracking ? "Esta câmera está com o rastreamento por IA ligado"
+							: "IA agendada por uma cena: liga quando a câmera chegar ao preset");
 			cb.aiBadge->setVisible(ai);
 		}
 		bool showLive = live && s.liveWarning;
@@ -899,11 +912,15 @@ void PtzDock::refresh()
 	if (st.live && s.liveLimitSpeed)
 		line += QString("\nNo ar: velocidade limitada a %1%").arg(s.liveSpeedPercent);
 	if (st.tracking)
-		line += "\nRastreamento por IA ligado";
-	if (st.live && s.liveGuard == LiveGuard::Confirmar)
-		line += "\nNo ar: presets e Home pedem confirmação";
-	else if (st.live && s.liveGuard == LiveGuard::Bloquear)
-		line += "\nNo ar: presets e Home bloqueados";
+		line += st.trackingPending ? "\nRastreamento por IA: esperando a câmera confirmar" : "\nRastreamento por IA ligado";
+	else if (st.trackingScheduled)
+		line += "\nIA agendada: liga quando a câmera chegar ao preset";
+	else if (st.trackingUnknown)
+		line += "\nEstado da IA desconhecido (IA? desliga)";
+	if ((st.live || st.liveUnknown) && s.liveGuard != LiveGuard::Permitir)
+		line += QString("\n%1: presets, Home e IA %2")
+				.arg(st.live ? "No ar" : "Sem saber se está no ar")
+				.arg(s.liveGuard == LiveGuard::Confirmar ? "pedem confirmação" : "bloqueados");
 	if (line != status_->text())
 		status_->setText(line);
 	QString w = PluginState::get().sourceWarning();
@@ -917,16 +934,27 @@ void PtzDock::refresh()
 		aiBtn_->setVisible(showAi);
 	if (aiBtn_->isChecked() != st.tracking)
 		aiBtn_->setChecked(st.tracking);
-	QString aiTip = st.trackingAvailable ? (st.tracking ? "Rastreamento por IA ligado: clique para desligar"
-							   : "Rastreamento por IA: clique para ligar")
-					     : "Rastreamento por IA: teste antes os recursos da câmera (Configurações › Câmeras)";
+	// IA = ligado/desligado; IA… = agendada pela cena; IA? = estado desconhecido; borda tracejada = esperando confirmar
+	QString aiText = st.trackingUnknown ? "IA?" : (!st.tracking && st.trackingScheduled) ? "IA…" : "IA";
+	if (aiBtn_->text() != aiText)
+		aiBtn_->setText(aiText);
+	QString aiTip = !st.trackingAvailable ? "Rastreamento por IA: teste antes os recursos da câmera (Configurações › Câmeras)"
+			: st.trackingUnknown  ? "Estado do rastreamento desconhecido: clique para DESLIGAR (depois, clique de novo para ligar)"
+			: st.tracking	      ? (st.trackingPending ? "Rastreamento por IA ligado, esperando a câmera confirmar: clique para desligar"
+								    : "Rastreamento por IA ligado: clique para desligar")
+			: st.trackingScheduled ? "IA agendada por uma cena: liga quando a câmera chegar ao preset. Clique para ligar já"
+					       : "Rastreamento por IA: clique para ligar";
 	if (aiBtn_->toolTip() != aiTip) {
 		aiBtn_->setToolTip(aiTip);
-		aiBtn_->setStyleSheet(st.trackingAvailable
-					      ? "QToolButton{font-weight:bold;font-size:8pt;}QToolButton:checked{background:#7e57c2;"
-						"color:white;border:1px solid #b39ddb;border-radius:3px;}"
-					      : "QToolButton{font-weight:bold;font-size:8pt;color:palette(mid);border:1px dashed "
-						"palette(mid);border-radius:3px;}");
+		bool dashed = st.trackingPending || st.trackingScheduled || st.trackingUnknown;
+		aiBtn_->setStyleSheet(
+			st.trackingAvailable
+				? QString("QToolButton{font-weight:bold;font-size:8pt;%1}QToolButton:checked{background:#7e57c2;"
+					  "color:white;border:1px %2 #b39ddb;border-radius:3px;}")
+					  .arg(dashed ? "border:1px dashed #9575cd;border-radius:3px;" : "")
+					  .arg(dashed ? "dashed" : "solid")
+				: "QToolButton{font-weight:bold;font-size:8pt;color:palette(mid);border:1px dashed "
+				  "palette(mid);border-radius:3px;}");
 	}
 	bool showPreset = st.presetSpeedAvailable;
 	if (presetSpeed_->isVisibleTo(this) != showPreset)

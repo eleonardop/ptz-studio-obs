@@ -78,7 +78,7 @@ UdpSocket::~UdpSocket()
 
 bool UdpSocket::isOpen() const
 {
-	return fd_ != kInvalid;
+	return fd_.load() != kInvalid;
 }
 
 bool UdpSocket::open(std::string &error)
@@ -96,7 +96,7 @@ bool UdpSocket::open(std::string &error)
 	DWORD ret = 0;
 	WSAIoctl((SOCKET)s, SIO_UDP_CONNRESET, &off, sizeof off, nullptr, 0, &ret, nullptr, nullptr);
 #endif
-	fd_ = s;
+	fd_.store(s);
 	return true;
 }
 
@@ -107,7 +107,7 @@ bool UdpSocket::connectTo(const std::string &ip, int port, std::string &error)
 		error = "endereço IP inválido: \"" + ip + "\" (use o formato 192.168.1.100)";
 		return false;
 	}
-	if (::connect((decltype(::socket(0, 0, 0)))fd_, (sockaddr *)&sa, sizeof sa) != 0) {
+	if (::connect((decltype(::socket(0, 0, 0)))fd_.load(), (sockaddr *)&sa, sizeof sa) != 0) {
 		error = "falha ao preparar o envio para " + ip;
 		return false;
 	}
@@ -116,30 +116,35 @@ bool UdpSocket::connectTo(const std::string &ip, int port, std::string &error)
 
 bool UdpSocket::send(const Bytes &d)
 {
-	if (fd_ == kInvalid)
+	std::lock_guard<std::mutex> g(sendMu_);
+	intptr_t f = fd_.load();
+	if (f == kInvalid)
 		return false;
-	auto n = ::send((decltype(::socket(0, 0, 0)))fd_, (const char *)d.data(), (int)d.size(), 0);
+	auto n = ::send((decltype(::socket(0, 0, 0)))f, (const char *)d.data(), (int)d.size(), 0);
 	return n == (decltype(n))d.size();
 }
 
 bool UdpSocket::sendTo(const Bytes &d, const std::string &ip, int port)
 {
 	sockaddr_in sa;
-	if (fd_ == kInvalid || !makeAddr(ip, port, sa))
+	std::lock_guard<std::mutex> g(sendMu_);
+	intptr_t f = fd_.load();
+	if (f == kInvalid || !makeAddr(ip, port, sa))
 		return false;
-	auto n = ::sendto((decltype(::socket(0, 0, 0)))fd_, (const char *)d.data(), (int)d.size(), 0, (sockaddr *)&sa,
+	auto n = ::sendto((decltype(::socket(0, 0, 0)))f, (const char *)d.data(), (int)d.size(), 0, (sockaddr *)&sa,
 			  sizeof sa);
 	return n == (decltype(n))d.size();
 }
 
 int UdpSocket::receiveEx(Bytes &out, int timeoutMs, std::string *fromIp)
 {
-	if (fd_ == kInvalid)
+	intptr_t fd = fd_.load();
+	if (fd == kInvalid)
 		return -1;
 #ifdef _WIN32
 	fd_set rs;
 	FD_ZERO(&rs);
-	FD_SET((SOCKET)fd_, &rs);
+	FD_SET((SOCKET)fd, &rs);
 	timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
 	int r = ::select(0, &rs, nullptr, nullptr, &tv);
 	if (r == 0)
@@ -147,7 +152,7 @@ int UdpSocket::receiveEx(Bytes &out, int timeoutMs, std::string *fromIp)
 	if (r < 0)
 		return -1;
 #else
-	pollfd p{(int)fd_, POLLIN, 0};
+	pollfd p{(int)fd, POLLIN, 0};
 	int r = ::poll(&p, 1, timeoutMs);
 	if (r == 0)
 		return 0;
@@ -159,7 +164,7 @@ int UdpSocket::receiveEx(Bytes &out, int timeoutMs, std::string *fromIp)
 	uint8_t buf[2048];
 	sockaddr_in from{};
 	socklen_t len = sizeof from;
-	auto n = ::recvfrom((decltype(::socket(0, 0, 0)))fd_, (char *)buf, sizeof buf, 0, (sockaddr *)&from, &len);
+	auto n = ::recvfrom((decltype(::socket(0, 0, 0)))fd, (char *)buf, sizeof buf, 0, (sockaddr *)&from, &len);
 	if (n <= 0)
 		return -1;
 	out.assign(buf, buf + n);
@@ -178,10 +183,10 @@ bool UdpSocket::receive(Bytes &out, int timeoutMs, std::string *fromIp)
 
 void UdpSocket::close()
 {
-	if (fd_ != kInvalid) {
-		closesock(fd_);
-		fd_ = kInvalid;
-	}
+	std::lock_guard<std::mutex> g(sendMu_);
+	intptr_t f = fd_.exchange(kInvalid);
+	if (f != kInvalid)
+		closesock(f);
 }
 
 const char *linkStateName(LinkState s)

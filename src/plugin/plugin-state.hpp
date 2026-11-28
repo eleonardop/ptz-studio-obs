@@ -80,12 +80,13 @@ private:
 	QTimer saveTimer_;
 	QTimer pollTimer_;
 	bool started_ = false;
-	std::set<std::string> lastLive_;
+	std::set<std::string> lastLive_, lastUnknown_;
+	bool liveSent_ = false;
 	struct PendingScene {
 		std::string scene;
 		ScenePreset action; // preset e/ou rastreamento
 	};
-	void runSceneAction(const ScenePreset &sp);
+	void runSceneAction(const ScenePreset &sp, bool onProgram = false);
 	static std::string describeSceneAction(const ScenePreset &sp);
 	std::vector<PendingScene> pendingScenes_;
 	std::function<QString()> previewScene_;

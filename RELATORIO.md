@@ -1,4 +1,49 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.0)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.1)
+
+## Versão 1.2.1: correções da auditoria técnica e de segurança da 1.2.0
+
+Os IDs são os da matriz de risco da auditoria. Cada correção tem um teste automático em `tests/ia-safety-test.cpp`
+(câmeras, página web e GameSir simulados, com ASan/UBSan e ThreadSanitizer), que falhava na 1.2.0.
+
+**Arquitetura das paradas (STOP).** Três tipos, com regras diferentes:
+1. *Fim de um movimento que o plug-in mandou:* sai **sempre**, mesmo com a câmera rastreando ou em teste, para a
+   câmera que recebeu o movimento. Na troca de câmera, os reforços vão para a câmera antiga ("despedida"), não para
+   a nova. Se a conexão cai no meio de um movimento, o STOP sai assim que ela volta.
+2. *Reforços automáticos* (repetições e a parada ao reconectar): **não** vão para câmera rastreando, em teste ou com o
+   estado da IA desconhecido (regra 2).
+3. *Parar movimentos* (atalho do OBS e botão X do GameSir, agora a mesma função): desliga a IA da câmera ativa,
+   cancela a IA agendada pelas cenas e o teste de recursos, manda o STOP e exige o analógico no centro antes de
+   mover de novo.
+
+| ID | Problema na 1.2.0 | Correção na 1.2.1 | Teste |
+|---|---|---|---|
+| R01 | IA agendada pela cena ligava depois de Parar, de outro preset, do Home ou com o operador movendo (aos 12 s) | Cancelada por qualquer ação do operador; espera a câmera parar (±2 unidades por 0,6 s, até 60 s) em vez de ligar aos 12 s; aparece no painel como **IA…** | `ia-depois` (5 casos) |
+| R02 | IA agendada ligava no ar sem confirmação (até em "Bloquear") | Revalida na hora: câmera no ar ou sem saber → não liga e avisa (cenas do Programa continuam ligando) | `p6-no-ar`, `p7-troca` |
+| R03 | Teste de recursos engolia todo STOP | Tipo 1 sempre sai; Parar cancela o teste | `sonda-parar`, mapa do STOP |
+| R04 | Teste não parava ao entrar no ar nem ao fechar a janela | Confere o "no ar" antes de cada movimento (para com STOP); fechar a janela interrompe | `sonda-parar` |
+| R05 | "Parar teste" mandava Home, preset e posição | Interrompido = STOP e nenhum movimento depois | `p9-velocidade` |
+| R06 | Teste deixava a velocidade de preset no máximo ou no mínimo | Todo formato aceito fica com a velocidade da barra Preset; o resultado lista o que mudou | `p9-velocidade` |
+| R07 | X do GameSir não desligava a IA | Mesma função do atalho Parar | `p1b-parar-gamesir` |
+| R08 | "No ar desconhecido" valia como "fora" | Vale como no ar para pedir confirmação (preset, Home e IA); painel mostra "Sem saber se está no ar" | `p6-no-ar` |
+| R09 | Ao abrir com a câmera rastreando: 21 a 27 STOPs e painel "desligado" | Estado inicial **IA?**: nenhum reforço até ler o estado (54 lê na hora); A3/página web ficam IA? até o operador agir | `p3-fechar` |
+| R10 | Comando de IA sem confirmação | 54: confirmado pela leitura em ~1,6 s; "desligar" perdido é reenviado uma vez ("ligar" nunca é reenviado sozinho); página web que não respondeu não deixa o painel "ligado" | `p2-rede`, `http` |
+| R11 | A3 e página web divergiam para sempre | Queda de conexão → IA?; página web lida a cada 5 s (comparando com os textos aprendidos dos nossos comandos) | `p2-rede`, `p3-fechar` |
+| R12 | Pela página web, o movimento manual começava 700 ms antes de a IA desligar | O primeiro movimento (e o preset/Home) espera a página confirmar (até 2 s) | `http` |
+| R13 | Velocidade do preset perdida na rajada | A nova tentativa manda velocidade + preset juntos (também na câmera de fora) | `p5-preset` |
+| R14 | Suporte parcial deixava a câmera rastreando sem aviso | Tenta desligar de novo; se não desligar, aviso para usar o controle remoto (F4); sem estado, pergunta se desligou | `p10-teste-falha` |
+| R15 | Teste não devolvia a posição (só IA) nem avisava as mudanças | Devolve e confere a posição; avisa o que mudou; A3 avisa para religar | `p10-teste-falha` |
+| R16 | Página web que muda sozinha contava como prova | Prova = o texto muda ao ligar e volta ao de antes ao desligar | `p10-teste-falha` |
+| R17 | "Desligar IA" da cena esperava a câmera sair do ar | Vale na hora | `plugin-state.cpp` (leitura) |
+| R20 | IA ligada por fora com o operador movendo | O movimento dele termina (STOP) antes de a câmera passar a mandar | `p8-externo` |
+| R21 | Mensagens do teste levavam a falso negativo | Esperas acompanham a câmera lenta; erro 03 = "ocupada, teste de novo"; mensagem de viagem longa corrigida | `p10-teste-falha` |
+| R22 | Ligar/desligar a IA e gravar o estado não eram uma operação só | Uma trava única para comando + estado; a câmera que desligou é a registrada pelo controlador | `p12-corrida` (TSan) |
+| R23 | Reforços de STOP iam para a nova câmera depois da troca | Vão para a antiga ("despedida") | mapa do STOP |
+| R24 | Parar com o analógico inclinado voltava a mover | Exige voltar ao centro | mapa do STOP |
+| R25 | Câmera calada na consulta de estado atrasava a leitura do zoom | Depois de 3 consultas sem resposta, lê a cada 30 s e avisa | (medição de desempenho) |
+| — | Achado depois da auditoria, ao repetir o ThreadSanitizer 6 vezes (já existia na 1.1.1): na troca de câmera, a conexão antiga podia ser fechada enquanto outra thread ainda enviava por ela (o número do socket podia ser reaproveitado) | O fechamento espera o envio terminar e o envio nunca usa um socket já fechado | `engine-safety-test` com ThreadSanitizer, 10 repetições sem aviso |
+
+Não corrigidos nesta versão: **R18** (mais de uma fonte por câmera, pendente desde a 1.1.0) e **R26** (comandos de
+sondagem fora do padrão: só a câmera real dirá). Itens que dependem da LJ510 real continuam na seção 3 (35 a 42).
 
 ## Versão 1.2.0: rastreamento por IA, velocidade do preset e teste de recursos
 
@@ -122,7 +167,17 @@ rápida de câmera, tela e controle mudando configurações juntos, painel trava
 a câmera no ar, gravar com e sem conexão, preset de cena para outra câmera, resposta atrasada no UDP puro e foco
 chamado por duas threads (`tests/engine-safety-test.cpp`).
 
-**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 11 grupos, 29 verificações:** proteção de cena na Prévia (com e
+**Recursos, rastreamento por IA e velocidade do preset (câmeras simuladas de vários tipos), 11 cenários:**
+`tests/features-test.cpp`, com AddressSanitizer e ThreadSanitizer.
+
+**Segurança da IA, das paradas e do teste de recursos (cenários da auditoria da 1.2.0):** GameSir caindo e Parar com
+a IA ligada, rede caindo com a IA (inclusive comando perdido), fechar e abrir o OBS com a câmera rastreando, Home e
+preset com a IA, IA agendada pela cena contra o operador e contra o "no ar", troca de câmera, IA mudada pelo controle
+remoto, velocidade do preset no teste, teste de recursos com câmera desligada, lenta, ocupada, com suporte parcial e
+página web enganosa, teste interrompido (Parar, no ar, GameSir), IA pela página web e corrida entre IA e operador
+(`tests/ia-safety-test.cpp`, com AddressSanitizer e ThreadSanitizer).
+
+**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 14 grupos, 40 verificações:** proteção de cena na Prévia (com e
 sem fonte, fonte renomeada), preset esperando a câmera sair do ar, Home só segurando, seta segurada com perda de foco,
 janela por cima e tela travada, confirmação no ar, foco automático e arquivo de configurações (`tests/plugin-tests`).
 
@@ -170,6 +225,14 @@ Nenhum destes foi simulado ou dado como aprovado. Eles precisam ser feitos no PC
 | 32 | Preset com rastreamento | Com o rastreamento ligado, chamar um preset | O rastreamento desliga e a câmera vai ao preset |
 | 33 | Cena "Pregação" | Ligar a uma cena preset + "Ligar" rastreamento e colocar a cena no Programa | A câmera vai ao preset e só depois começa a seguir |
 | 34 | Velocidade do preset | Barra Preset em 20% e em 100%; depois a caixa "mesma do controle" | A ida ao preset fica mais lenta/rápida; com a caixa, acompanha a barra P/T |
+| 35 | Parar com a IA ligada | Com o rastreamento ligado, apertar X no GameSir (e depois o atalho Parar) | O rastreamento desliga e a câmera para |
+| 36 | Cena com IA + Parar | Cena preset + "Ligar"; apertar Parar durante a ida ao preset | A câmera para e a IA não liga depois ("IA agendada ... cancelada") |
+| 37 | Cena com IA + corte rápido | Cena preset + "Ligar" na Prévia; cortar para o Programa antes de a câmera chegar | A IA não liga sozinha; o painel avisa; o botão IA pede confirmação |
+| 38 | Abrir o OBS com a câmera rastreando | Ligar a IA, fechar o OBS, abrir de novo | A câmera continua seguindo; o botão mostra IA? e depois IA roxo (se ela informa o estado) |
+| 39 | STOP e IA (anotar) | Com a IA ligada pelo controle remoto, mandar uma parada (soltar uma seta não serve: use Parar) | Anotar se a câmera sai do rastreamento com um STOP (decide o peso dos itens R09 e rede C da auditoria) |
+| 40 | Parar o teste de recursos | Durante o teste, clicar em Parar teste; repetir fechando a janela | A câmera para onde está, sem voltar ao Home |
+| 41 | Teste e câmera no ar | Durante o teste, pôr a cena da câmera no Programa | O teste para sozinho com a câmera parada |
+| 42 | Velocidade depois do teste | Depois do teste, acionar um preset longe | A velocidade é a da barra Preset |
 
 ## 4. Limitações conhecidas
 

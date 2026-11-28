@@ -432,7 +432,7 @@ int main(int argc, char **argv)
 					       }));
 		printLines(r);
 		CHECK(r.track == TrackCmd::ViscaA3 && !r.trackStatus, "rastreamento: formato antigo, confirmado pelo operador");
-		CHECK(asked == 1, "uma pergunta só (não há estado para ler)");
+		CHECK(asked == 2, "duas perguntas: ligou? e desligou? (não há estado para ler)");
 		CHECK(r.presetSpeed == PresetSpeedCmd::Sony7E, "velocidade do preset: formato Sony, confirmada pelo movimento");
 	}
 

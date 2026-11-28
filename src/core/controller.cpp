@@ -61,6 +61,14 @@ void Controller::setCamera(const Camera &cam)
 		owner_.reset();
 		requireNeutral_ = true; // a nova câmera só se move depois que as entradas voltarem ao centro
 		zoomFraction_.store(-1);
+		// os reforços da parada eram da câmera anterior (o motor os manda para ela): nada vai para a nova
+		ptRep_.cancel();
+		zoomRep_.cancel();
+		focusRep_.cancel();
+		holdForOff_ = false;
+		deferred_.clear();
+		deferredPend_.reset();
+		pendingReconnectStop_ = false;
 	}
 }
 
@@ -184,6 +192,11 @@ void Controller::tick(double dt, double now)
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	if (tripFlag_.exchange(0) == 1)
 		consumeTrip();
+	if (holdForOff_ && now >= holdUntil_) {
+		holdForOff_ = false;
+		flushDeferred();
+		say("A página da câmera não confirmou que desligou o rastreamento: o comando voltou para você.");
+	}
 	servicePending(now);
 	serviceSave(now);
 
@@ -259,8 +272,13 @@ void Controller::applyPanTilt(int pan, int tilt, double now)
 		}
 		return;
 	}
-	if (tracking_ && !sentPan_ && !sentTilt_)
-		dropTracking("você assumiu o comando");
+	if (!sentPan_ && !sentTilt_) {
+		takeovers_++;
+		if (tracking_ || trackUnknown_)
+			dropTracking("você assumiu o comando", now);
+	}
+	if (holdForOff_)
+		return; // rastreamento pela página web: espera ela confirmar o "desligar" (até 2 s)
 	bool changed = pan != sentPan_ || tilt != sentTilt_;
 	double since = (now - lastPt_) * 1000.0;
 	if ((changed && since >= cam_.commandIntervalMs) || (!changed && since >= kKeepAliveMs)) {
@@ -288,8 +306,13 @@ void Controller::applyZoom(int zoom, double now)
 		}
 		return;
 	}
-	if (tracking_ && !sentZoom_)
-		dropTracking("você assumiu o comando");
+	if (!sentZoom_) {
+		takeovers_++;
+		if (tracking_ || trackUnknown_)
+			dropTracking("você assumiu o comando", now);
+	}
+	if (holdForOff_)
+		return;
 	bool changed = zoom != sentZoom_;
 	double since = (now - lastZoom_) * 1000.0;
 	if ((changed && since >= cam_.commandIntervalMs) || (!changed && since >= kKeepAliveMs)) {
@@ -375,6 +398,22 @@ bool Controller::guardianCheck(double nowMono, double limitMs)
 void Controller::reassertStopIfIdle(double now)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (pendingReconnectStop_) {
+		// a conexão caiu com um movimento NOSSO em curso: o STOP sai assim que ela volta (sempre)
+		pendingReconnectStop_ = false;
+		int a = cam_.viscaAddress;
+		tx(visca::panTiltStop(a));
+		tx(visca::zoom(a, 0));
+		tx(visca::focus(a, 0));
+		if (noAutoStops()) {
+			tx(visca::panTiltStop(a));
+		} else {
+			ptRep_.arm();
+			zoomRep_.arm();
+			focusRep_.arm();
+		}
+		return;
+	}
 	bool mv = sentPan_ || sentTilt_ || sentZoom_ || sentFocus_;
 	if (mv || now < travelUntil_ || noAutoStops())
 		return;
@@ -485,8 +524,10 @@ void Controller::resend(Pending &p, double now)
 	p.retries++;
 	p.sent = now;
 	p.acksSeen = 0;
-	p.acksExpected = 1;
+	p.acksExpected = p.pre.empty() ? 1 : 2;
 	p.rejected = false;
+	if (!p.pre.empty())
+		tx(p.pre); // a velocidade vai de novo junto: sem ela, o preset iria na velocidade gravada na câmera
 	tx(p.packet);
 }
 
@@ -496,15 +537,36 @@ void Controller::stopAll(const std::string &reason)
 	stopAllLocked(reason);
 }
 
+void Controller::operatorStop()
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	stopAllLocked("parar", true);
+	requireNeutral_ = true; // analógico ainda inclinado não volta a mover: precisa passar pelo centro
+}
+
+void Controller::linkLost(const std::string &reason)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (sentPan_ || sentTilt_ || sentZoom_ || sentFocus_)
+		pendingReconnectStop_ = true;
+	safetyStopLocked(reason);
+}
+
 void Controller::safetyStop(const std::string &reason)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	safetyStopLocked(reason);
 }
 
-void Controller::stopAllLocked(const std::string &reason)
+// Três tipos de parada (ver RELATORIO, v1.2.1):
+//  1. fim de um movimento que o plug-in mandou: sai SEMPRE, mesmo com rastreamento ou teste;
+//  2. reforços automáticos (repetições): só sem rastreamento, sem teste e com o estado da IA conhecido;
+//  3. "Parar movimentos" (explicitStop): sai sempre.
+// Devolve verdadeiro se mandou STOP.
+bool Controller::stopAllLocked(const std::string &reason, bool explicitStop)
 {
 	(void)reason;
+	bool was = sentPan_ || sentTilt_ || sentZoom_ || sentFocus_;
 	px_ = py_ = pz_ = 0;
 	ux_ = uy_ = uz_ = 0;
 	owner_.reset();
@@ -515,29 +577,42 @@ void Controller::stopAllLocked(const std::string &reason)
 	pend_.reset();
 	motion_.reset();
 	sentPan_ = sentTilt_ = sentZoom_ = sentFocus_ = 0;
-	if (noAutoStops()) {
-		// rastreando: quem move é a câmera; parada automática atrapalharia (o operador desliga pelo botão IA)
+	holdForOff_ = false;
+	deferred_.clear();
+	deferredPend_.reset();
+	bool quietCam = noAutoStops();
+	if (!was && !explicitStop && quietCam) {
+		// a câmera se move sozinha (rastreamento ou teste) e nada nosso está em movimento: nenhuma parada
 		ptRep_.cancel();
 		zoomRep_.cancel();
 		focusRep_.cancel();
-		return;
+		return false;
 	}
 	int a = cam_.viscaAddress;
 	tx(visca::panTiltStop(a));
 	tx(visca::zoom(a, 0));
 	tx(visca::focus(a, 0));
-	ptRep_.arm();
-	zoomRep_.arm();
-	focusRep_.arm();
+	if (quietCam) {
+		tx(visca::panTiltStop(a)); // repetição imediata (UDP); sem reforço agendado
+		ptRep_.cancel();
+		zoomRep_.cancel();
+		focusRep_.cancel();
+	} else {
+		ptRep_.arm();
+		zoomRep_.arm();
+		focusRep_.arm();
+	}
+	return true;
 }
 
 void Controller::safetyStopLocked(const std::string &reason)
 {
-	stopAllLocked(reason);
+	bool sent = stopAllLocked(reason);
 	requireNeutral_ = true;
-	if (noAutoStops())
-		return; // nada a parar: o operador não estava movendo e a câmera segue o rastreamento
-	tx(visca::panTiltStop(cam_.viscaAddress)); // repetição deliberada: UDP não garante entrega
+	if (!sent)
+		return; // nada nosso em movimento e a câmera segue o rastreamento (ou o teste)
+	if (!noAutoStops())
+		tx(visca::panTiltStop(cam_.viscaAddress)); // repetição deliberada: UDP não garante entrega
 	say("Parada de segurança: " + reason);
 }
 
@@ -587,38 +662,57 @@ bool Controller::recallPreset(int slot, double now)
 		    ").");
 		return false;
 	}
-	if (tracking_)
-		dropTracking("indo ao preset");
-	stopAllLocked("antes de acionar preset");
+	if (tracking_ || trackUnknown_)
+		dropTracking("indo ao preset", now);
+	bool hold = holdForOff_;
+	double holdUntil = holdUntil_;
+	bool stops = stopAllLocked("antes de acionar preset");
+	holdForOff_ = hold;
+	holdUntil_ = holdUntil;
 	bool speed = cam_.presetSpeedCmd != PresetSpeedCmd::Nenhum;
+	Bytes speedPkt;
 	if (speed)
-		tx(visca::presetSpeed(cam_.viscaAddress, cam_.presetSpeedCmd, slot,
-				      presetGrade(m_, cam_, clampd(liveFactor_.load(), 0.05, 1.0))));
+		speedPkt = visca::presetSpeed(cam_.viscaAddress, cam_.presetSpeedCmd, slot,
+					      presetGrade(m_, cam_, clampd(liveFactor_.load(), 0.05, 1.0)));
 	Bytes pkt = visca::presetRecall(cam_.viscaAddress, slot);
-	tx(pkt);
 	ptRep_.cancel();
 	zoomRep_.cancel();
 	focusRep_.cancel();
 	presetLatch_ = true;
 	Pending p;
+	p.pre = speedPkt;
 	p.packet = pkt;
 	p.name = "o preset " + std::to_string(slot);
 	p.sent = now;
-	p.acksExpected = speed ? 5 : 4; // 3 paradas (+ velocidade) + o recall
+	p.acksExpected = (stops ? 3 : 0) + (speed ? 1 : 0) + 1; // paradas + velocidade + o recall
+	travelName_ = "preset " + std::to_string(slot);
+	if (holdForOff_) { // rastreamento pela página web: o preset espera ela confirmar o "desligar"
+		if (speed)
+			deferred_.push_back(speedPkt);
+		deferred_.push_back(pkt);
+		p.acksExpected = (speed ? 1 : 0) + 1;
+		deferredPend_ = p;
+		return true;
+	}
+	if (speed)
+		tx(speedPkt);
+	tx(pkt);
 	pend_ = p;
 	travelUntil_ = now + kTravelGraceSeconds;
-	travelName_ = "preset " + std::to_string(slot);
 	return true;
 }
 
 void Controller::home(double now)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
-	if (tracking_)
-		dropTracking("indo ao Home");
-	stopAllLocked("antes de ir ao Home");
+	if (tracking_ || trackUnknown_)
+		dropTracking("indo ao Home", now);
+	bool hold = holdForOff_;
+	double holdUntil = holdUntil_;
+	bool stops = stopAllLocked("antes de ir ao Home");
+	holdForOff_ = hold;
+	holdUntil_ = holdUntil;
 	Bytes pkt = visca::home(cam_.viscaAddress);
-	tx(pkt);
 	ptRep_.cancel();
 	zoomRep_.cancel();
 	focusRep_.cancel();
@@ -627,17 +721,25 @@ void Controller::home(double now)
 	p.packet = pkt;
 	p.name = "o Home";
 	p.sent = now;
-	p.acksExpected = 4;
+	p.acksExpected = (stops ? 3 : 0) + 1;
+	travelName_ = "Home";
+	if (holdForOff_) {
+		deferred_.push_back(pkt);
+		p.acksExpected = 1;
+		deferredPend_ = p;
+		return;
+	}
+	tx(pkt);
 	pend_ = p;
 	travelUntil_ = now + kTravelGraceSeconds;
-	travelName_ = "Home";
 }
 
 bool Controller::needsFastTick() const
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	return sentPan_ || sentTilt_ || sentZoom_ || sentFocus_ || ptRep_.step < kStopSteps ||
-	       zoomRep_.step < kStopSteps || focusRep_.step < kStopSteps || pend_.has_value() || saveWatch_.has_value();
+	       zoomRep_.step < kStopSteps || focusRep_.step < kStopSteps || pend_.has_value() || saveWatch_.has_value() ||
+	       holdForOff_;
 }
 
 bool Controller::waitingNeutral() const
@@ -658,12 +760,18 @@ std::optional<Source> Controller::inControl() const
 	return owner_;
 }
 
-void Controller::setTracking(bool on, const Bytes &offPacket)
+void Controller::setTracking(bool on, const Bytes &offPacket, bool unknown)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	trackOff_ = offPacket;
+	if (on && !tracking_.load() && (sentPan_ || sentTilt_ || sentZoom_ || sentFocus_))
+		stopAllLocked("rastreamento"); // ligou (por nós ou por fora) com o operador movendo: o movimento dele termina
 	tracking_ = on;
+	trackUnknown_ = !on && unknown;
 	if (on) {
+		holdForOff_ = false;
+		deferred_.clear();
+		deferredPend_.reset();
 		requireNeutral_ = true; // analógico inclinado ao ligar não desliga na hora: precisa voltar ao centro antes
 		// o operador não está movendo (ou acabou de parar): nada de reforço de parada daqui em diante
 		ptRep_.cancel();
@@ -675,15 +783,55 @@ void Controller::setTracking(bool on, const Bytes &offPacket)
 }
 
 // Chamado com a trava segurada, antes do primeiro comando de movimento (ou do preset/Home).
-void Controller::dropTracking(const char *why)
+// Estado desconhecido também manda o "desligar" (direção segura). Pela página web, o "desligar" vai pelo motor
+// e o movimento espera a confirmação (releaseHold) por até 2 s.
+void Controller::dropTracking(const char *why, double now)
 {
-	if (!tracking_)
+	bool wasOn = tracking_.load(), unk = trackUnknown_.load();
+	if (!wasOn && !unk)
 		return;
-	if (!trackOff_.empty())
+	if (!trackOff_.empty()) {
 		tx(trackOff_);
+	} else {
+		holdForOff_ = true;
+		holdUntil_ = now + 2.0;
+	}
 	tracking_ = false;
-	trackDropped_ = true;
-	say(std::string("Rastreamento por IA desligado: ") + why + ".");
+	trackUnknown_ = false;
+	trackDroppedId_ = cam_.id;
+	if (wasOn)
+		say(std::string("Rastreamento por IA desligado: ") + why + ".");
+}
+
+std::string Controller::takeTrackingDropped()
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	std::string id;
+	id.swap(trackDroppedId_);
+	return id;
+}
+
+void Controller::releaseHold()
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	if (!holdForOff_)
+		return;
+	holdForOff_ = false;
+	flushDeferred();
+}
+
+void Controller::flushDeferred()
+{
+	for (auto &b : deferred_)
+		tx(b);
+	deferred_.clear();
+	if (deferredPend_) {
+		double now = monoNow();
+		pend_ = deferredPend_;
+		pend_->sent = now;
+		deferredPend_.reset();
+		travelUntil_ = now + kTravelGraceSeconds;
+	}
 }
 
 int Controller::presetGrade(const MotionSettings &m, const Camera &c, double liveFactor)

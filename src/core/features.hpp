@@ -27,6 +27,8 @@ struct FeatureProbeOptions {
 	std::function<bool(const std::string &question)> ask;
 	std::function<void(const std::string &)> progress;
 	const std::atomic<bool> *cancel = nullptr;
+	// Consultado antes de cada movimento: falso = parar já (a câmera entrou no ar). Nulo = sempre pode.
+	std::function<bool()> mayMove;
 	// tempos (os testes automáticos usam menores)
 	int settleMs = 500;     // posição igual por este tempo = câmera parada
 	int maxTravelMs = 20000; // viagem mais longa que isto: conta como "bem lenta" e o teste segue
@@ -43,6 +45,9 @@ struct FeatureReport {
 	std::string presetProof;
 	bool presetTested = false;
 	bool cancelled = false;
+	bool stoppedOnAir = false; // interrompido porque a câmera entrou no ar
+	bool trackLeftOn = false;  // a câmera ligou o rastreamento e não desligou pelo comando
+	bool busy = false;         // a câmera respondeu "ocupada" (erro 03): o resultado não vale, testar de novo
 	std::vector<std::string> lines; // resumo em português para a tela
 };
 

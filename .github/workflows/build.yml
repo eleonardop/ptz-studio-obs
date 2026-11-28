@@ -38,6 +38,14 @@ jobs:
           g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/features-test.cpp $CORE -o features-tsan
           ./features-tsan
 
+      - name: Segurança da IA, das paradas e do teste de recursos (cenários da auditoria da 1.2.0)
+        run: |
+          CORE="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp src/core/features.cpp"
+          g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -pthread tests/ia-safety-test.cpp $CORE -o ia-asan
+          ./ia-asan
+          g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/ia-safety-test.cpp $CORE -o ia-tsan
+          ./ia-tsan
+
       - name: Lado OBS/Qt (painel, proteção de cena, configurações) com o OBS simulado
         run: |
           sudo apt-get update -qq
