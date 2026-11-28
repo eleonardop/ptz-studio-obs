@@ -12,7 +12,7 @@ LJ510-30X-N).
 ## 1. Instalação
 
 1. Feche o OBS Studio.
-2. Execute `PTZ-Studio-OBS-Instalador-1.1.0.exe` e siga o assistente (ele pede permissão de administrador).
+2. Execute `PTZ-Studio-OBS-Instalador-1.1.1.exe` e siga o assistente (ele pede permissão de administrador).
 3. Abra o OBS. Em **Docks** (menu superior) marque **PTZ Studio** e **PTZ Presets** e arraste os dois para onde
    quiser (ver a seção 3).
 
@@ -38,7 +38,9 @@ Abra **Ferramentas > PTZ Studio – Configurações** (ou o botão ⚙ no painel
   plug-in testa as portas 1259 e 52381 (e a porta digitada) nos dois protocolos e já preenche a combinação que
   respondeu.
 * **Fonte no OBS**: escolha a fonte de vídeo desta câmera no OBS. Com isso o painel mostra **NO AR** quando a câmera
-  está na transmissão.
+  está na transmissão. **Importante:** sem a fonte, o plug-in não sabe quando a câmera está no ar; por segurança, os
+  presets automáticos de cena na Prévia ficam bloqueados e o painel mostra um aviso laranja. Se você renomear a fonte
+  no OBS, o plug-in acompanha o novo nome sozinho.
 * **Velocidade máx.** Pan/Tilt/Zoom: limite da própria câmera (VISCA: Pan 1–24, Tilt 1–20, Zoom 1–8).
 * **Maior nº de preset aceito**: muitas câmeras aceitam só uma faixa (por exemplo 0–127). Números acima disso são
   recusados no plug-in, antes de chegar à câmera.
@@ -70,14 +72,18 @@ O **PTZ Studio** muda de formato sozinho conforme o lugar onde você encaixa o d
 | **AR** (vermelho) no botão | Essa câmera está no Programa do OBS (no ar) |
 | ⚙ | Configurações |
 | 8 setas | Segure para mover; solte para parar. As diagonais movem os dois eixos |
-| Casinha (centro) | Posição inicial (Home) |
+| Casinha (centro) | Posição inicial (Home): **segure meio segundo** (um clique rápido não faz nada) |
 | Zoom + / − | Segure para aproximar/afastar |
-| Velocidade P/T e Zoom | De 1% a 100% (fica gravada). Também dá para mudar pelo controle (seção 4) |
+| Velocidade P/T e Zoom | De 1% a 100% (fica gravada; o zoom anda mesmo em 1%, e a % vale também para os gatilhos). Também dá para mudar pelo controle (seção 4) |
 | Quadro **Foco**: − / + | Ajuste manual do foco (segure) |
 | Quadro **Foco**: AF / Focar | Liga/desliga o foco automático · foco de um toque (foca uma vez e mantém) |
 | Quadro **Imagem**: ☀− / ☀+ e E− / E+ | Brilho e exposição da câmera (segure para repetir) |
 
 O quadro de Foco e Imagem fica separado das velocidades de propósito, para evitar cliques sem querer.
+
+Segurança das setas, do zoom e do foco: se a janela do OBS perder o foco (Alt+Tab, um aviso do Windows), se abrir
+uma janela por cima do painel ou se a tela do OBS travar, o movimento para sozinho. Para continuar, solte e aperte de
+novo.
 
 Embaixo das velocidades aparecem o estado da conexão, o controle e avisos (por exemplo "Indo para preset 3...").
 "Z 50%" é a posição do zoom lida da câmera; **P/T ×0,45** aparece quando a redução de velocidade pelo zoom está agindo.
@@ -149,6 +155,13 @@ lendo o controle.
 **Segurar para confirmar**: Home e Gravar preset no controle só disparam depois de segurar o botão (500 ms por
 padrão). Um toque sem querer não tira a câmera do enquadramento.
 
+**Combinações em qualquer ordem**: com uma combinação (por exemplo View + ↑) e o mesmo botão sozinho ligado a outra
+função (↑ = preset 1), não importa qual dos dois botões desce primeiro: vale a combinação. Para isso, a função do
+botão sozinho espera um instante (0,15 s, ou até soltar). A função **Parar** nunca espera.
+
+**Soluços do controle**: uma falha rápida de leitura (Bluetooth/USB) não para a câmera. Só depois de 0,15 s sem
+leitura o controle conta como desconectado e a câmera para.
+
 ---
 
 ## 5. Movimento gradual e proteção contra movimentos indevidos
@@ -192,8 +205,13 @@ Aba **Cenas e ao vivo > Preset ligado à cena**:
 Fora do Modo Estúdio não existe Prévia, então vale a troca do Programa.
 
 Proteção: se a câmera da cena colocada na Prévia **já estiver no ar** (a fonte dela no Programa), o preset não é
-enviado e o painel avisa. Assim a transmissão nunca mostra a câmera se deslocando. Para isso funcionar, preencha a
-**Fonte no OBS** de cada câmera.
+enviado na hora e o painel avisa. Ele fica esperando: se a câmera sair do ar com a cena ainda na Prévia, o preset vai
+nesse momento; se outra cena entrar na Prévia, ele é descartado. Assim a transmissão nunca mostra a câmera se
+deslocando. Para isso funcionar, preencha a **Fonte no OBS** de cada câmera: **sem ela, os presets na Prévia não
+são enviados** (o plug-in não sabe se a câmera está no ar).
+
+Para uma câmera que não é a controlada no painel, o preset de cena é reenviado se a câmera não confirmar (até 3
+envios), e o painel avisa se ela não responder.
 
 ---
 
@@ -203,7 +221,17 @@ Com a **Fonte no OBS** escolhida na aba Câmeras:
 
 * o painel mostra **NO AR** quando a câmera controlada está no Programa;
 * com **Limitar a velocidade enquanto a câmera estiver no ar** ligado, Pan/Tilt e Zoom ficam mais lentos
-  (60% por padrão), para movimentos mais suaves na transmissão.
+  (60% por padrão), para movimentos mais suaves na transmissão;
+* **Presets e Home no ar** (eles movem a imagem da transmissão):
+  * **Pedir confirmação** (padrão): no painel aparece a pergunta "está no ar... mesmo assim?"; no controle e nos
+    atalhos, aperte o mesmo botão de novo em até 2 segundos;
+  * **Bloquear**: não deixa acionar presets nem o Home enquanto a câmera estiver no ar;
+  * **Permitir sem perguntar**: como na versão 1.1.0.
+
+  Os presets automáticos de cena não pedem confirmação: eles têm a proteção própria da Prévia (seção 6).
+
+**Gravar preset**: a mensagem "Preset N gravado na câmera" só aparece depois de a câmera responder. Sem conexão, o
+painel avisa que o preset **NÃO** foi gravado.
 
 ---
 
@@ -215,6 +243,8 @@ Em **Arquivo > Configurações > Teclas de atalho**, procure por "PTZ Studio":
 * Home, Parar movimentos, Próxima câmera, Câmera anterior, Focar agora, Alternar foco automático;
 * Velocidade Pan/Tilt +10% / −10% e Velocidade do zoom +10% / −10%;
 * Acionar preset 1 a 16.
+
+Os atalhos ficam gravados assim que você muda (não só ao fechar o OBS).
 
 O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 
@@ -233,3 +263,6 @@ O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 | Movimento rápido demais com zoom fechado | Ligue **Pan/Tilt mais lento conforme o zoom fecha** e diminua a **Velocidade no zoom máximo** |
 | Brilho não muda | A câmera pode não aceitar o ajuste de brilho por VISCA (aviso aparece no painel); use Exp + / − |
 | Preset recusado | O número passou do que a câmera aceita; ajuste **Maior nº de preset aceito** |
+| Aviso laranja "escolha a Fonte no OBS" | Em **Configurações > Câmeras**, escolha a fonte de vídeo da câmera (sem ela, os presets na Prévia ficam bloqueados) |
+| "Câmera no ar: repita em até 2 s" | Proteção da câmera no ar: aperte o mesmo botão de novo para confirmar (ou mude em **Cenas e ao vivo**) |
+| "O painel parou de confirmar o botão apertado" | A tela do OBS travou com uma seta apertada e o movimento parou por segurança; solte e aperte de novo |

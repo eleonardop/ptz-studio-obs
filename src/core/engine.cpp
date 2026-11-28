@@ -83,8 +83,14 @@ void Engine::attachClient(const std::shared_ptr<ViscaClient> &c, const std::stri
 				std::lock_guard<std::mutex> g(mu_);
 				active = id == activeId_;
 			}
+			if (r.kind == ResponseKind::Ack) {
+				std::lock_guard<std::mutex> g(bgMu_);
+				ackCams_.insert(id);
+			}
 			if (active)
 				ctl_->onResponse(r, monoNow());
+			else
+				onBackgroundResponse(id, r);
 		},
 		[this, id](LinkState st, const std::string &) {
 			bool active;
@@ -174,6 +180,7 @@ void Engine::stop()
 
 void Engine::applySettings(const Settings &in)
 {
+	std::lock_guard<std::recursive_mutex> ag(applyMu_);
 	Settings s = in;
 	s.normalize();
 	auto ns = std::make_shared<const Settings>(s);
@@ -247,6 +254,7 @@ void Engine::applySettings(const Settings &in)
 
 void Engine::setActiveCamera(const std::string &id)
 {
+	std::lock_guard<std::recursive_mutex> ag(applyMu_);
 	std::shared_ptr<const Settings> cur = settings();
 	if (!cur->findCamera(id) || id == cur->activeCameraId)
 		return;
@@ -259,6 +267,7 @@ void Engine::setActiveCamera(const std::string &id)
 
 void Engine::adjustSpeed(bool zoom, int delta, int setTo)
 {
+	std::lock_guard<std::recursive_mutex> ag(applyMu_);
 	Settings s = *settings();
 	int &v = zoom ? s.motion.zoomSpeedPercent : s.motion.panTiltSpeedPercent;
 	int nv = setTo > 0 ? setTo : v + delta;
@@ -303,6 +312,7 @@ std::vector<CameraLink> Engine::cameraLinks() const
 
 void Engine::cycleCamera(int dir)
 {
+	std::lock_guard<std::recursive_mutex> ag(applyMu_);
 	auto s = settings();
 	if (s->cameras.size() < 2)
 		return;
@@ -325,6 +335,7 @@ void Engine::setUiArrow(int dx, int dy)
 {
 	dx = std::max(-1, std::min(1, dx));
 	dy = std::max(-1, std::min(1, dy));
+	uiStamp_ = monoNow();
 	uiDx_ = dx;
 	uiDy_ = dy;
 	if (dx || dy)
@@ -334,6 +345,7 @@ void Engine::setUiArrow(int dx, int dy)
 
 void Engine::setUiZoom(int dir)
 {
+	uiStamp_ = monoNow();
 	uiZoom_ = dir > 0 ? 1 : dir < 0 ? -1 : 0;
 	if (dir)
 		ctl_->requestUiControl();
@@ -342,37 +354,91 @@ void Engine::setUiZoom(int dir)
 
 void Engine::setUiFocus(int dir)
 {
+	dir = dir > 0 ? 1 : dir < 0 ? -1 : 0;
+	uiStamp_ = monoNow();
+	uiFocus_ = dir;
 	ctl_->setUiFocus(dir);
 	wakeLoop();
 }
 
-void Engine::uiRecallPreset(int slot)
+bool Engine::activeLive() const
 {
+	std::lock_guard<std::mutex> g(mu_);
+	return live_.count(activeId_) > 0;
+}
+
+bool Engine::needsLiveConfirm() const
+{
+	return activeLive() && settings()->liveGuard == LiveGuard::Confirmar;
+}
+
+// Proteção da câmera no ar: preset e Home movem a imagem da transmissão.
+//   Permitir: passa. Bloquear: recusa (mesmo confirmado). Pedir confirmação: a tela pergunta antes
+//   (Ask::Confirmado); pelo controle ou atalho, o mesmo comando repetido em até 2,5 s confirma.
+bool Engine::passLiveGuard(const std::string &key, const std::string &what, Ask ask)
+{
+	LiveGuard mode = settings()->liveGuard;
+	if (ask == Ask::Cena || mode == LiveGuard::Permitir || !activeLive())
+		return true;
+	if (mode == LiveGuard::Bloquear) {
+		post("Câmera no ar: " + what + " bloqueado (Configurações › Cenas e ao vivo).");
+		return false;
+	}
+	if (ask == Ask::Confirmado)
+		return true;
+	double now = monoNow();
+	{
+		std::lock_guard<std::mutex> g(confirmMu_);
+		if (confirmKey_ == key && now < confirmUntil_) {
+			confirmKey_.clear();
+			return true;
+		}
+		confirmKey_ = key;
+		confirmUntil_ = now + kLiveConfirmSeconds;
+	}
+	post("Câmera no ar: repita em até 2 s para confirmar " + what + ".");
+	return false;
+}
+
+bool Engine::uiRecallPreset(int slot, Ask ask)
+{
+	if (!passLiveGuard("preset " + std::to_string(slot), "o preset " + std::to_string(slot), ask))
+		return false;
 	if (ctl_->recallPreset(slot, monoNow())) {
 		requestZoomRead(6);
 		wakeLoop();
 		post("Preset " + std::to_string(slot) + " acionado");
+		return true;
 	}
+	return false;
 }
 
-void Engine::uiSavePreset(int slot)
+bool Engine::uiSavePreset(int slot)
 {
+	auto c = activeClient();
+	if (!c || c->state() != LinkState::Conectado) {
+		post("A câmera não está conectada: o preset " + std::to_string(slot) + " NÃO foi gravado.");
+		return false;
+	}
 	wakeLoop();
-	if (ctl_->savePreset(slot, monoNow()))
-		post("Preset " + std::to_string(slot) + " gravado na câmera");
+	// a mensagem "gravado" só aparece quando a câmera responder (Controller::serviceSave)
+	return ctl_->savePreset(slot, monoNow());
 }
 
-void Engine::uiHome()
+bool Engine::uiHome(Ask ask)
 {
+	if (!passLiveGuard("home", "a ida ao Home", ask))
+		return false;
 	ctl_->home(monoNow());
 	requestZoomRead(6);
 	wakeLoop();
 	post("Indo para a posição inicial (Home)");
+	return true;
 }
 
 void Engine::uiStop()
 {
-	uiDx_ = uiDy_ = uiZoom_ = 0;
+	uiDx_ = uiDy_ = uiZoom_ = uiFocus_ = 0;
 	ctl_->stopAll("parar");
 	wakeLoop();
 }
@@ -394,10 +460,9 @@ void Engine::focusOnePush()
 	auto cam = s->activeCamera();
 	if (!cam)
 		return;
-	if (autoFocusOn_) {
+	if (autoFocusOn_.exchange(false)) {
 		// o foco de um toque só vale com o foco manual
 		sendActive(visca::autoFocus(cam->viscaAddress, false));
-		autoFocusOn_ = false;
 	}
 	sendActive(visca::focusOnePush(cam->viscaAddress));
 	post("Focando agora (1 toque)");
@@ -413,10 +478,8 @@ void Engine::imageStep(bool brightness, int dir)
 		int b = brightness_.load();
 		if (b < 0) {
 			needBrightRead_ = true;
-			if (!brightAsked_) {
-				brightAsked_ = true;
+			if (!brightAsked_.exchange(true))
 				post("Lendo o brilho atual da câmera...");
-			}
 			return;
 		}
 		b = std::max(0, std::min(255, b + dir * 8));
@@ -464,11 +527,100 @@ void Engine::recallPresetOn(const std::string &cameraId, int slot)
 			addr = cam->viscaAddress;
 	}
 	if (cameraId == active || cameraId.empty()) {
-		uiRecallPreset(slot);
+		uiRecallPreset(slot, Ask::Cena); // presets de cena têm a proteção própria (Prévia x Programa)
 		return;
 	}
-	if (c)
-		c->send(visca::presetRecall(addr, slot));
+	std::string name;
+	if (auto s = settings(); auto cam = s->findCamera(cameraId))
+		name = cam->name;
+	if (!c || c->state() != LinkState::Conectado) {
+		post(name + " sem conexão: o preset " + std::to_string(slot) + " da cena não foi enviado.");
+		return;
+	}
+	Bytes pkt = visca::presetRecall(addr, slot);
+	{
+		std::lock_guard<std::mutex> g(bgMu_);
+		BgRecall b;
+		b.slot = slot;
+		b.packet = pkt;
+		b.sent = monoNow();
+		b.name = name;
+		bg_[cameraId] = b;
+		bgBusy_ = true;
+	}
+	c->send(pkt);
+	wakeLoop();
+}
+
+// Resposta de uma câmera que não é a ativa: confirma (ou recusa) o preset de cena enviado a ela.
+void Engine::onBackgroundResponse(const std::string &id, const Response &r)
+{
+	std::string msg;
+	{
+		std::lock_guard<std::mutex> g(bgMu_);
+		auto it = bg_.find(id);
+		if (it == bg_.end())
+			return;
+		if (r.kind == ResponseKind::Ack || r.kind == ResponseKind::Conclusao) {
+			bg_.erase(it);
+		} else if (r.kind == ResponseKind::Erro && (r.errorCode() == 0x02 || r.errorCode() == 0x41)) {
+			msg = it->second.name + " RECUSOU o preset " + std::to_string(it->second.slot) +
+			      ". Confira se esse número existe nela.";
+			bg_.erase(it);
+		}
+		bgBusy_ = !bg_.empty();
+	}
+	if (!msg.empty())
+		post(msg);
+}
+
+bool Engine::backgroundPending()
+{
+	return bgBusy_.load();
+}
+
+// Sem confirmação em 300 ms: envia de novo (até 2 vezes). Repetir um preset é inofensivo.
+void Engine::serviceBackground(double now)
+{
+	if (!bgBusy_.load())
+		return;
+	std::vector<std::pair<std::string, Bytes>> resend;
+	std::vector<std::string> msgs;
+	{
+		std::lock_guard<std::mutex> g(bgMu_);
+		for (auto it = bg_.begin(); it != bg_.end();) {
+			auto &b = it->second;
+			if (now - b.sent < 0.3) {
+				++it;
+				continue;
+			}
+			if (b.retries < 2) {
+				b.retries++;
+				b.sent = now;
+				resend.emplace_back(it->first, b.packet);
+				++it;
+				continue;
+			}
+			if (ackCams_.count(it->first))
+				msgs.push_back("Sem confirmação de " + b.name + " para o preset " + std::to_string(b.slot) +
+					       " da cena. Confira a câmera.");
+			it = bg_.erase(it);
+		}
+		bgBusy_ = !bg_.empty();
+	}
+	for (auto &p : resend) {
+		std::shared_ptr<ViscaClient> c;
+		{
+			std::lock_guard<std::mutex> g(mu_);
+			auto it = clients_.find(p.first);
+			if (it != clients_.end())
+				c = it->second;
+		}
+		if (c)
+			c->send(p.second);
+	}
+	for (auto &m : msgs)
+		post(m);
 }
 
 void Engine::setLiveCameras(const std::set<std::string> &ids)
@@ -494,7 +646,7 @@ void Engine::handleAction(Action a, int prm)
 		uiHome();
 		break;
 	case Action::AutoFoco:
-		autoFocus(!autoFocusOn_);
+		autoFocus(!autoFocusOn_.load());
 		break;
 	case Action::FocoUmToque:
 		focusOnePush();
@@ -670,7 +822,20 @@ void Engine::loop()
 
 		bool joyActive = false;
 		bool ok = s->joystickEnabled && joy_->poll(snap_);
+		// Soluço: uma ou poucas leituras falhas (Bluetooth/USB) com o controle ainda aberto não são desconexão.
+		// O ciclo só pula a leitura (vale a última, no máximo 150 ms): sem tranco na imagem, sem parada de
+		// segurança, sem esperar o analógico voltar ao centro e sem mensagens. Passou disso: desconectado.
+		bool glitch = false;
 		if (ok) {
+			joyFailSince_ = 0;
+		} else if (joyWasConnected_ && s->joystickEnabled && joy_->connected()) {
+			if (joyFailSince_ == 0)
+				joyFailSince_ = now;
+			glitch = now - joyFailSince_ < kJoyGlitchSeconds;
+		}
+		if (glitch) {
+			joyActive = true; // mantém a última leitura (o vigia de 600 ms continua valendo)
+		} else if (ok) {
 			if (!joyWasConnected_) {
 				rest_.reset();
 				router_.reset();
@@ -733,8 +898,9 @@ void Engine::loop()
 				}
 				post("Controle desconectado");
 			}
+			joyFailSince_ = 0;
 		}
-		joyWasConnected_ = ok;
+		joyWasConnected_ = ok || glitch;
 		if (viewWanted && now - lastDevList > 3) {
 			lastDevList = now;
 			auto names = joy_->deviceNames();
@@ -750,13 +916,25 @@ void Engine::loop()
 		int tilt = c1(router_.heldTilt + H(HotkeyHold::TiltCima) - H(HotkeyHold::TiltBaixo));
 		int zoom = c1(router_.heldZoom + H(HotkeyHold::ZoomAproximar) - H(HotkeyHold::ZoomAfastar));
 		int focus = c1(router_.heldFocus + H(HotkeyHold::FocoDistante) - H(HotkeyHold::FocoProximo));
-		int ux = uiDx_.load(), uy = uiDy_.load(), uz = uiZoom_.load();
+		// Botões da tela: valem enquanto o painel confirma que continuam apertados (a cada 100 ms).
+		// Lê a direção ANTES do carimbo (a tela grava o carimbo antes da direção).
+		int ux = uiDx_.load(), uy = uiDy_.load(), uz = uiZoom_.load(), uf = uiFocus_.load();
+		double uiAt = uiStamp_.load();
+		if ((ux || uy || uz || uf) && now - uiAt > kUiLeaseSeconds) {
+			if (uiStamp_.load() == uiAt) {
+				uiDx_ = uiDy_ = uiZoom_ = uiFocus_ = 0;
+				ctl_->setUiFocus(0);
+				post("O painel parou de confirmar o botão apertado: movimento parado por segurança.");
+			}
+			ux = uy = uz = uf = 0;
+		}
 		ctl_->setDigital(pan, tilt, zoom, focus);
 		ctl_->setTriggerZoom(router_.heldZoomAnalog);
-		ctl_->setAnalog(Source::Tela, ux, uy, uz, now);
+		ctl_->setAnalog(Source::Tela, ux, uy, uz, (ux || uy || uz) ? uiAt : now);
 
 		imageHold(true, router_.heldBright, now);
 		imageHold(false, router_.heldExposure, now);
+		serviceBackground(now);
 
 		bool live;
 		{
@@ -779,8 +957,9 @@ void Engine::loop()
 		wasZoom = zoomNow;
 		wasPanTilt = ptNow;
 
-		bool busy = ctl_->needsFastTick() || joyActive || ux || uy || uz || pan || tilt || zoom || focus ||
-			    router_.heldBright || router_.heldExposure || router_.holdingAction != Action::Nenhuma;
+		bool busy = ctl_->needsFastTick() || joyActive || ux || uy || uz || uf || pan || tilt || zoom || focus ||
+			    router_.heldBright || router_.heldExposure || router_.holdingAction != Action::Nenhuma ||
+			    backgroundPending();
 		double period = busy ? 0.010 : (ok ? 0.016 : 0.100);
 		auto deadline = std::chrono::steady_clock::now() +
 				std::chrono::microseconds((long long)((now + period - monoNow()) * 1e6));
@@ -839,10 +1018,15 @@ void Engine::workerLoop()
 			nextPeriodic = now + 10;
 			continue;
 		}
+		// Câmera lenta: a espera acompanha o tempo de resposta (dobra a cada consulta sem resposta, até 1,5 s;
+		// volta a 2,5× o tempo medido quando responde). Antes, com 600 ms de atraso o zoom nunca era lido.
+		int waitMs = std::clamp(inqWaitMs_, 400, 1500);
 		if (needBrightRead_.exchange(false)) {
 			Response r;
 			int v = 0;
-			if (c->inquire(visca::brightnessInquiry(cam->viscaAddress), 500, r, visca::isValueReply) &&
+			// brilho: 90 50 00 00 0p 0q FF (o formato do zoom tem números nas duas primeiras casas)
+			auto isBrightness = [](const Bytes &b) { return visca::isValueReply(b) && b[2] == 0 && b[3] == 0; };
+			if (c->inquire(visca::brightnessInquiry(cam->viscaAddress), std::max(500, waitMs), r, isBrightness) &&
 			    r.kind == ResponseKind::Inquerito && visca::tryReadValue(r.payload, v)) {
 				brightness_ = v;
 				post("Brilho atual da câmera: " + std::to_string(v) + ". Segure o botão para ajustar.");
@@ -859,12 +1043,18 @@ void Engine::workerLoop()
 		nextPeriodic = now + 10;
 		Response r;
 		int pos = 0;
-		if (c->inquire(visca::zoomPositionInquiry(cam->viscaAddress), 400, r, visca::isValueReply) &&
-		    r.kind == ResponseKind::Inquerito && visca::tryReadZoomPosition(r.payload, pos)) {
+		double asked = monoNow();
+		bool answered = c->inquire(visca::zoomPositionInquiry(cam->viscaAddress), waitMs, r, visca::isValueReply);
+		if (answered)
+			inqWaitMs_ = std::clamp((int)((monoNow() - asked) * 1000.0 * 2.5), 400, 1500);
+		else
+			inqWaitMs_ = std::min(1500, waitMs * 2);
+		if (answered && r.kind == ResponseKind::Inquerito && visca::tryReadZoomPosition(r.payload, pos)) {
 			zoomFails_ = 0;
-			if (pos > zoomMax_)
-				zoomMax_ = pos;
-			ctl_->setZoomFraction(std::max(0.0, std::min(1.0, pos / (double)zoomMax_)));
+			int mx = zoomMax_.load();
+			if (pos > mx)
+				zoomMax_ = mx = pos;
+			ctl_->setZoomFraction(std::max(0.0, std::min(1.0, pos / (double)mx)));
 		} else if (++zoomFails_ >= 3) {
 			ctl_->setZoomFraction(-1);
 		}

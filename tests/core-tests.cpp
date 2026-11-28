@@ -380,6 +380,179 @@ TEST(configuracao_normaliza)
 	CHECK(s.motion.panTiltSpeedPercent == 100);
 	CHECK(s.cameras[0].port == 1);
 	CHECK(s.activeCamera() == &s.cameras[0]);
+	s.liveGuard = (LiveGuard)7;
+	s.normalize();
+	CHECK(s.liveGuard == LiveGuard::Confirmar); // valor inválido volta ao padrão seguro
+}
+
+// ---------------------------------------------------------------- correções da versão 1.1.1
+
+// Rig com % de Pan/Tilt e de zoom escolhidas; entrada pela tela, botão do controle ou gatilho.
+struct SpeedRig {
+	Controller c{[](const Bytes &) {}};
+	double t = 100;
+	SpeedRig(int ptPct, int zPct)
+	{
+		Camera cam;
+		cam.id = "c";
+		c.setCamera(cam);
+		MotionSettings m;
+		m.panTiltSpeedPercent = ptPct;
+		m.zoomSpeedPercent = zPct;
+		c.setMotion(m);
+		for (int i = 0; i < 3; i++)
+			step(0, 0, 0);
+	}
+	void step(double x, double y, double z, int dig = 0, double trig = 0)
+	{
+		t += 0.01;
+		c.setAnalog(Source::Tela, x, y, z, t);
+		c.setDigital(0, 0, dig, 0);
+		c.setTriggerZoom(trig);
+		c.tick(0.01, t);
+	}
+};
+
+// Problema 4: de 1% a 10% o zoom não andava. Problema 5: o gatilho ignorava a %.
+TEST(zoom_anda_em_qualquer_porcentagem_e_gatilho_obedece)
+{
+	int lastBtn = 0, lastTrig = 0;
+	for (int pct : {1, 5, 10, 11, 30, 60, 100}) {
+		SpeedRig ui(pct, pct), btn(pct, pct), trig(pct, pct);
+		for (int i = 0; i < 300; i++) {
+			ui.step(0, 0, 1);
+			btn.step(0, 0, 0, 1);
+			trig.step(0, 0, 0, 0, 1.0);
+		}
+		CHECK(ui.c.sentZoom() >= 1);  // nunca parado
+		CHECK(btn.c.sentZoom() >= 1);
+		CHECK(trig.c.sentZoom() >= 1);
+		CHECK(btn.c.sentZoom() >= lastBtn); // mais % nunca fica mais lento
+		CHECK(trig.c.sentZoom() >= lastTrig);
+		lastBtn = btn.c.sentZoom();
+		lastTrig = trig.c.sentZoom();
+	}
+	SpeedRig lo(65, 20), hi(65, 100);
+	for (int i = 0; i < 300; i++) {
+		lo.step(0, 0, 0, 0, 1.0);
+		hi.step(0, 0, 0, 0, 1.0);
+	}
+	CHECK(lo.c.sentZoom() < hi.c.sentZoom()); // gatilho a 20% mais lento que a 100%
+}
+
+// Problema 7: a ordem em que os botões da combinação descem não pode mudar o resultado.
+TEST(combinacao_em_qualquer_ordem)
+{
+	std::vector<Binding> b(2);
+	b[0].button = vbtn::DpadUp;
+	b[0].action = Action::AcionarPreset;
+	b[0].parameter = 1;
+	b[1].button = vbtn::DpadUp;
+	b[1].modifier = 6; // View + ↑
+	b[1].action = Action::VelPanTiltMais;
+	auto run = [&](std::vector<std::set<int>> frames, double step) {
+		ButtonRouter r;
+		std::vector<Action> fired;
+		r.setTrigger([&](Action a, int) { fired.push_back(a); });
+		double t = 1;
+		for (auto &f : frames) {
+			r.update(f, b, t, nullptr, 500);
+			t += step;
+		}
+		return fired;
+	};
+	using V = std::vector<Action>;
+	CHECK((run({{6}, {6, vbtn::DpadUp}, {6}, {}}, 0.02) == V{Action::VelPanTiltMais})); // View primeiro
+	CHECK((run({{6, vbtn::DpadUp}, {}}, 0.02) == V{Action::VelPanTiltMais}));            // juntos
+	CHECK((run({{vbtn::DpadUp}, {6, vbtn::DpadUp}, {}}, 0.02) == V{Action::VelPanTiltMais})); // ↑ 20 ms antes
+	CHECK((run({{vbtn::DpadUp}, {}}, 0.05) == V{Action::AcionarPreset}));                      // toque curto em ↑
+	CHECK((run({{vbtn::DpadUp}, {vbtn::DpadUp}, {vbtn::DpadUp}, {vbtn::DpadUp}}, 0.06) ==
+	       V{Action::AcionarPreset})); // ↑ segurado: vale depois de 150 ms, uma vez só
+	// modificador com função própria: vale ao soltar, se a combinação não foi usada
+	b.push_back(Binding{6, -1, Action::ProximaCamera, 0});
+	CHECK((run({{6}, {6}, {}}, 0.05) == V{Action::ProximaCamera}));
+	CHECK((run({{6}, {6, vbtn::DpadUp}, {6}, {}}, 0.05) == V{Action::VelPanTiltMais}));
+	// Parar nunca espera, mesmo fazendo parte de uma combinação
+	b.push_back(Binding{2, -1, Action::Parar, 0});
+	b.push_back(Binding{2, 6, Action::Home, 0});
+	CHECK((run({{2}}, 0.02) == V{Action::Parar}));
+}
+
+// Problema 10: o vigia não disparava porque a tela era "renovada" a cada ciclo.
+TEST(vigia_para_quando_a_tela_para_de_confirmar)
+{
+	Rig r;
+	r.run(1, 0, 0, 20, Source::Tela);
+	CHECK(r.c.sentPan() > 0);
+	double stamp = r.t; // a tela parou de confirmar aqui (painel travado)
+	for (int i = 0; i < 30; i++) { // 480 ms: ainda dentro do limite
+		r.t += 0.016;
+		r.c.setAnalog(Source::Fisico, 0, 0, 0, r.t);
+		r.c.setAnalog(Source::Tela, 1, 0, 0, stamp);
+		r.c.tick(0.016, r.t);
+	}
+	CHECK(r.c.sentPan() > 0);
+	for (int i = 0; i < 20; i++) { // passa de 600 ms sem confirmação
+		r.t += 0.016;
+		r.c.setAnalog(Source::Fisico, 0, 0, 0, r.t); // o controle físico continua chegando
+		r.c.setAnalog(Source::Tela, 1, 0, 0, stamp);
+		r.c.tick(0.016, r.t);
+	}
+	CHECK(r.c.sentPan() == 0); // parou mesmo com o controle físico "vivo"
+	CHECK(r.c.waitingNeutral());
+}
+
+// Problema 9: "gravado na câmera" só com resposta da câmera.
+TEST(gravar_preset_so_confirma_com_resposta)
+{
+	std::vector<std::string> msgs;
+	auto mk = [&](Rig &r) { r.c.setMessenger([&](const std::string &m) { msgs.push_back(m); }); };
+	{
+		Rig r;
+		mk(r);
+		r.c.onResponse(Response{ResponseKind::Ack, {0x90, 0x41, 0xFF}, {}}, r.t); // câmera que confirma
+		msgs.clear();
+		CHECK(r.c.savePreset(3, r.t));
+		r.run(0, 0, 0, 40);
+		bool gravado = false, aviso = false;
+		for (auto &m : msgs) {
+			gravado |= m.find("gravado na câmera") != std::string::npos;
+			aviso |= m.find("NÃO") != std::string::npos;
+		}
+		CHECK(!gravado); // sem resposta: nunca diz "gravado"
+		r.run(0, 0, 0, 80);
+		for (auto &m : msgs)
+			aviso |= m.find("NÃO") != std::string::npos;
+		CHECK(aviso); // avisa que pode não ter gravado
+	}
+	{
+		Rig r;
+		mk(r);
+		msgs.clear();
+		CHECK(r.c.savePreset(4, r.t));
+		r.c.onResponse(Response{ResponseKind::Ack, {0x90, 0x41, 0xFF}, {}}, r.t);
+		r.c.onResponse(Response{ResponseKind::Conclusao, {0x90, 0x51, 0xFF}, {}}, r.t);
+		r.run(0, 0, 0, 30);
+		bool gravado = false;
+		for (auto &m : msgs)
+			gravado |= m == "Preset 4 gravado na câmera";
+		CHECK(gravado);
+	}
+	{
+		Rig r;
+		mk(r);
+		msgs.clear();
+		CHECK(r.c.savePreset(5, r.t));
+		r.c.onResponse(Response{ResponseKind::Ack, {0x90, 0x41, 0xFF}, {}}, r.t);
+		r.c.onResponse(Response{ResponseKind::Erro, {0x90, 0x61, 0x41, 0xFF}, {}}, r.t + 0.05);
+		r.run(0, 0, 0, 40);
+		bool gravado = false, recusou = false;
+		for (auto &m : msgs) {
+			gravado |= m.find("gravado na câmera") != std::string::npos;
+			recusou |= m.find("RECUSOU") != std::string::npos;
+		}
+		CHECK(recusou && !gravado); // recusa depois do ACK: vale a recusa
+	}
 }
 
 int main()

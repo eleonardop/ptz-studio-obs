@@ -32,7 +32,7 @@ public:
 	void setCamera(const Camera &cam);  // para tudo antes de trocar de câmera
 	void setMotion(const MotionSettings &m);
 
-	// Entradas
+	// Entradas. "now" = quando essa entrada foi confirmada pela última vez (o vigia de 600 ms usa este horário).
 	void setAnalog(Source src, double x, double y, double z, double now);
 	void setDigital(int pan, int tilt, int zoom, int focus); // botões do controle + atalhos (zoom/pan com velocidade da tela)
 	void setTriggerZoom(double z);                            // gatilhos analógicos -1..+1
@@ -122,7 +122,7 @@ private:
 	int digPan_ = 0, digTilt_ = 0, digZoom_ = 0, digFocus_ = 0, uiFocus_ = 0;
 	double trigZoom_ = 0;
 	bool trigZoomWasOn_ = false;
-	double lastInput_ = -1e9;
+	double lastPhys_ = -1e9, lastUi_ = -1e9; // última confirmação de cada entrada (vigia)
 	std::atomic<int> sentPan_{0}, sentTilt_{0}, sentZoom_{0}, sentFocus_{0};
 	StopRepeat ptRep_, zoomRep_, focusRep_;
 	double lastPt_ = -1e9, lastZoom_ = -1e9;
@@ -132,7 +132,13 @@ private:
 	double travelUntil_ = -1e9;
 	std::optional<Pending> pend_;
 	bool ackSupported_ = false;
-	std::optional<std::pair<int, double>> saveWatch_;
+	struct SaveWatch {
+		int slot = 0;
+		double sent = 0;
+		bool answered = false; // a câmera respondeu (ACK ou conclusão) depois de receber a gravação
+	};
+	std::optional<SaveWatch> saveWatch_;
+	void serviceSave(double now);
 	double lastErrMsg_ = -1e9;
 
 	std::atomic<double> zoomFraction_{-1};

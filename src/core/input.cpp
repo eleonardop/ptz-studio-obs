@@ -81,6 +81,7 @@ void ButtonRouter::reset()
 	prevActive_.clear();
 	holdSince_.clear();
 	holdFired_.clear();
+	deferred_.clear();
 	heldPan = heldTilt = heldZoom = heldFocus = heldBright = heldExposure = 0;
 	heldZoomAnalog = 0;
 	holdingAction = Action::Nenhuma;
@@ -99,6 +100,40 @@ void ButtonRouter::update(const std::set<int> &now, const std::vector<Binding> &
 			    now.count(o.modifier))
 				return true;
 		return false;
+	};
+
+	// Combinações (modificador + botão): a ordem em que os dois botões descem não pode mudar o resultado.
+	auto isComboBase = [&](int button) {
+		for (auto &o : bindings)
+			if (o.modifier >= 0 && o.button == button && o.action != Action::Nenhuma)
+				return true;
+		return false;
+	};
+	auto isModifier = [&](int button) {
+		for (auto &o : bindings)
+			if (o.modifier == button && o.action != Action::Nenhuma)
+				return true;
+		return false;
+	};
+	auto instant = [](Action a) {
+		switch (a) {
+		case Action::PanEsquerda:
+		case Action::PanDireita:
+		case Action::TiltCima:
+		case Action::TiltBaixo:
+		case Action::ZoomAproximar:
+		case Action::ZoomAfastar:
+		case Action::FocoProximo:
+		case Action::FocoDistante:
+		case Action::BrilhoMais:
+		case Action::BrilhoMenos:
+		case Action::ExposicaoMais:
+		case Action::ExposicaoMenos:
+		case Action::Parar: // parar nunca espera
+			return false;
+		default:
+			return !holdToConfirm(a);
+		}
 	};
 
 	std::vector<const Binding *> active;
@@ -183,11 +218,50 @@ void ButtonRouter::update(const std::set<int> &now, const std::vector<Binding> &
 					holdProg = prog;
 					holdAct = b->action;
 				}
-			} else if (!prevActive_.count(key) && trigger_) {
-				trigger_(b->action, b->parameter);
+			} else if (!prevActive_.count(key)) {
+				bool mod = b->modifier < 0 && instant(b->action) && isModifier(b->button);
+				bool base = b->modifier < 0 && instant(b->action) && isComboBase(b->button);
+				if (b->modifier >= 0) {
+					// a combinação venceu: os botões dela não disparam mais a função de botão sozinho
+					deferred_.erase(b->button);
+					deferred_.erase(b->modifier);
+					if (trigger_)
+						trigger_(b->action, b->parameter);
+				} else if (mod || base) {
+					Deferred d;
+					d.action = b->action;
+					d.parameter = b->parameter;
+					d.since = clock;
+					d.untilRelease = mod;
+					deferred_[b->button] = d;
+				} else if (trigger_) {
+					trigger_(b->action, b->parameter);
+				}
 			}
 			break;
 		}
+	}
+	// funções de botão sozinho que estavam esperando: valem ao soltar ou depois da janela
+	for (auto it = deferred_.begin(); it != deferred_.end();) {
+		int button = it->first;
+		bool comboNow = false;
+		for (auto &o : bindings)
+			if (o.modifier >= 0 && o.action != Action::Nenhuma && (o.button == button || o.modifier == button) &&
+			    now.count(o.button) && now.count(o.modifier))
+				comboNow = true;
+		if (comboNow) {
+			it = deferred_.erase(it);
+			continue;
+		}
+		bool down = now.count(button) > 0;
+		bool fire = !down || (!it->second.untilRelease && clock - it->second.since >= kComboWindow);
+		if (fire) {
+			Deferred d = it->second;
+			it = deferred_.erase(it);
+			if (trigger_)
+				trigger_(d.action, d.parameter);
+		} else
+			++it;
 	}
 	for (auto it = holdSince_.begin(); it != holdSince_.end();) {
 		if (!keys.count(it->first)) {

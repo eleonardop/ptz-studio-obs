@@ -120,6 +120,10 @@ public:
 		}
 		HRESULT hr = dev_->Poll();
 		if (FAILED(hr)) {
+			if (hr == DIERR_UNPLUGGED) {
+				release();
+				return false;
+			}
 			hr = dev_->Acquire();
 			if (FAILED(hr)) {
 				lostFor(now);
@@ -130,6 +134,10 @@ public:
 		DIJOYSTATE2 st{};
 		hr = dev_->GetDeviceState(sizeof st, &st);
 		if (FAILED(hr)) {
+			if (hr == DIERR_UNPLUGGED) {
+				release(); // controle desligado de verdade: o motor para na hora, sem esperar
+				return false;
+			}
 			if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED)
 				dev_->Acquire();
 			lostFor(now);

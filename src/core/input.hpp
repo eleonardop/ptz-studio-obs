@@ -50,13 +50,23 @@ public:
 	double holdProgress = 0;
 
 	static bool holdToConfirm(Action a) { return a == Action::Home || a == Action::SalvarPreset; }
+	// Botão que também faz parte de uma combinação: a função dele sozinho espera este tempo
+	// (ou o botão ser solto) para ter certeza de que o outro botão da combinação não vem logo depois.
+	static constexpr double kComboWindow = 0.15;
 
 private:
 	using Key = std::tuple<int, int, int>;
+	struct Deferred {
+		Action action = Action::Nenhuma;
+		int parameter = 0;
+		double since = 0;
+		bool untilRelease = false; // modificador: a função dele sozinho só vale ao soltar sem ter usado a combinação
+	};
 	Trigger trigger_;
 	std::set<Key> prevActive_;
 	std::map<Key, double> holdSince_;
 	std::set<Key> holdFired_;
+	std::map<int, Deferred> deferred_; // por botão
 };
 
 // Repouso dos eixos (gatilhos): gravado só depois que todos ficam parados um instante.

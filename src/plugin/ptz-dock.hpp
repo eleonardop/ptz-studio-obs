@@ -2,6 +2,7 @@
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #pragma once
 
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QString>
 #include <QTimer>
@@ -34,6 +35,7 @@ protected:
 	void showEvent(QShowEvent *e) override;
 	void changeEvent(QEvent *e) override;
 	void resizeEvent(QResizeEvent *e) override;
+	bool eventFilter(QObject *o, QEvent *e) override;
 
 private slots:
 	void refresh();
@@ -60,6 +62,25 @@ private:
 	void watchDock();
 	void releaseAll();
 	void applySpeed();
+	// Botões de segurar (setas, zoom, foco): o painel confirma ao motor a cada 100 ms que continuam
+	// apertados e solta tudo sozinho se a janela perder o foco, se abrir uma janela por cima ou se o
+	// botão do mouse já tiver sido solto.
+	enum class HoldKind { Seta, Zoom, Foco };
+	struct Hold {
+		QToolButton *button = nullptr;
+		HoldKind kind = HoldKind::Seta;
+		int a = 0, b = 0;
+		bool byMouse = false;
+	};
+	void startHold(QToolButton *b, HoldKind kind, int a, int bb);
+	void endHold(QToolButton *b);
+	void sendHold(const Hold &h);
+	void checkHolds();
+	void dropHolds(const QString &why);
+	void homePressed();
+	void homeReleased();
+	void homeTick();
+	void goHome();
 
 	bool horizontal_ = false;
 	bool layoutDone_ = false;
@@ -85,6 +106,14 @@ private:
 	QFrame *imageBox_ = nullptr;
 	QToolButton *focusNear_ = nullptr, *focusFar_ = nullptr, *afBtn_ = nullptr, *onePush_ = nullptr;
 	QToolButton *brMinus_ = nullptr, *brPlus_ = nullptr, *exMinus_ = nullptr, *exPlus_ = nullptr;
+
+	std::vector<Hold> holds_;
+	QTimer holdTimer_;
+	bool nextPressByMouse_ = false;
+	QTimer homeTimer_;
+	QElapsedTimer homeClock_;
+	bool homeFired_ = false;
+	QLabel *warn_ = nullptr;
 
 	QTimer timer_;
 	QTimer msgClear_;
@@ -119,5 +148,7 @@ private:
 };
 
 void openSettingsDialog(QWidget *parent);
+// Câmera no ar com "pedir confirmação": pergunta antes de mover a imagem da transmissão.
+bool askLiveConfirm(QWidget *parent, const QString &what);
 
 } // namespace ptz

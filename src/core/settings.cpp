@@ -227,6 +227,8 @@ void Settings::normalize()
 		presetNames.swap(clean);
 	}
 	liveSpeedPercent = std::clamp(liveSpeedPercent, 10, 100);
+	if ((int)liveGuard < 0 || (int)liveGuard > 2)
+		liveGuard = LiveGuard::Confirmar;
 	holdMs = std::clamp(holdMs, 0, 3000);
 }
 

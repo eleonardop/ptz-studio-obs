@@ -112,6 +112,7 @@ private:
 	QComboBox *priority_ = nullptr;
 	QCheckBox *lockAxis_ = nullptr;
 	QSpinBox *ptPercent_ = nullptr, *zoomPercent_ = nullptr;
+	int loadedPt_ = -1, loadedZoom_ = -1; // valores mostrados ao abrir (o controle pode mudar enquanto a janela está aberta)
 	QCheckBox *reduceZoom_ = nullptr;
 	QSpinBox *reduceMin_ = nullptr;
 
@@ -120,6 +121,7 @@ private:
 	QTableWidget *sceneTable_ = nullptr;
 	QCheckBox *liveWarn_ = nullptr, *liveLimit_ = nullptr;
 	QSpinBox *livePercent_ = nullptr;
+	QComboBox *liveGuard_ = nullptr;
 };
 
 } // namespace ptz

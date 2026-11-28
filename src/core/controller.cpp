@@ -55,6 +55,7 @@ void Controller::setCamera(const Camera &cam)
 	if (changed) {
 		motion_.reset();
 		pend_.reset();
+		saveWatch_.reset();
 		travelUntil_ = -1e9;
 		presetLatch_ = false;
 		owner_.reset();
@@ -91,12 +92,13 @@ void Controller::setAnalog(Source src, double x, double y, double z, double now)
 		px_ = x;
 		py_ = y;
 		pz_ = z;
+		lastPhys_ = now;
 	} else {
 		ux_ = x;
 		uy_ = y;
 		uz_ = z;
+		lastUi_ = now;
 	}
-	lastInput_ = now;
 }
 
 void Controller::setDigital(int pan, int tilt, int zoom, int focus)
@@ -159,7 +161,7 @@ void Controller::pickInput(double &x, double &y, double &z)
 	if (owner_ == Source::Tela) {
 		x = ux_;
 		y = uy_;
-		z = uz_ * clampd(m_.zoomSpeedPercent, 1, 100) / 100.0;
+		z = uz_;
 	} else if (owner_ == Source::Fisico) {
 		x = px_;
 		y = py_;
@@ -183,13 +185,15 @@ void Controller::tick(double dt, double now)
 	if (tripFlag_.exchange(0) == 1)
 		consumeTrip();
 	servicePending(now);
+	serviceSave(now);
 
 	double ax, ay, az;
 	pickInput(ax, ay, az);
-	double zpct = clampd(m_.zoomSpeedPercent, 1, 100) / 100.0;
+	// A % do zoom é aplicada na velocidade de saída (como a de Pan/Tilt), nunca na entrada:
+	// aplicada antes da zona morta, de 1% a 10% o zoom não andava.
 	ax = clampd(ax + digPan_, -1, 1);
 	ay = clampd(ay + digTilt_, -1, 1);
-	az = clampd(az + digZoom_ * zpct + trigZoom_, -1, 1);
+	az = clampd(az + digZoom_ + trigZoom_, -1, 1);
 	int focus = std::max(-1, std::min(1, digFocus_ + uiFocus_));
 
 	bool neutral = focus == 0 && !isActive(ax, ay, az);
@@ -203,9 +207,14 @@ void Controller::tick(double dt, double now)
 		}
 	}
 
+	// Vigia: a entrada que está comandando precisa ter sido confirmada nos últimos 600 ms.
 	bool mv = sentPan_ || sentTilt_ || sentZoom_;
-	if (mv && (now - lastInput_) * 1000.0 > kWatchdogMs) {
-		safetyStopLocked("sem atualização de entrada (watchdog)");
+	double fresh = owner_ == Source::Tela	? lastUi_
+		       : owner_ == Source::Fisico ? lastPhys_
+						  : std::max(lastPhys_, lastUi_);
+	if (mv && (now - fresh) * 1000.0 > kWatchdogMs) {
+		safetyStopLocked(owner_ == Source::Tela ? "o painel parou de confirmar o botão (vigia)"
+							: "sem atualização de entrada (vigia)");
 		return;
 	}
 
@@ -227,7 +236,8 @@ void Controller::tick(double dt, double now)
 	ptScale *= zf * live;
 	int pan = toInt(o.pan, ptScale, cam_.maxPanSpeed);
 	int tilt = toInt(o.tilt, ptScale, cam_.maxTiltSpeed);
-	int zoom = toInt(o.zoom, live, cam_.maxZoomSpeed);
+	double zpct = clampd(m_.zoomSpeedPercent, 1, 100) / 100.0;
+	int zoom = toInt(o.zoom, zpct * live, cam_.maxZoomSpeed);
 
 	applyPanTilt(pan, tilt, now);
 	applyZoom(zoom, now);
@@ -395,15 +405,19 @@ static std::string describeError(uint8_t code)
 void Controller::onResponse(const Response &r, double now)
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
-	if (r.kind == ResponseKind::Ack) {
-		ackSupported_ = true;
-		if (pend_)
-			pend_->acksSeen++;
+	if (r.kind == ResponseKind::Ack || r.kind == ResponseKind::Conclusao) {
+		if (r.kind == ResponseKind::Ack) {
+			ackSupported_ = true;
+			if (pend_)
+				pend_->acksSeen++;
+		}
+		if (saveWatch_ && now - saveWatch_->sent < 2)
+			saveWatch_->answered = true;
 	} else if (r.kind == ResponseKind::Erro) {
 		uint8_t code = r.errorCode();
 		if (code == 0x02 || code == 0x41) {
-			if (saveWatch_ && now - saveWatch_->second < 2) {
-				int slot = saveWatch_->first;
+			if (saveWatch_ && now - saveWatch_->sent < 2) {
+				int slot = saveWatch_->slot;
 				saveWatch_.reset();
 				say("A câmera RECUSOU gravar o preset " + std::to_string(slot) +
 				    ". Confira se esse número existe nela.");
@@ -522,8 +536,30 @@ bool Controller::savePreset(int slot, double now)
 		return false;
 	}
 	tx(visca::presetSet(cam_.viscaAddress, slot));
-	saveWatch_ = std::make_pair(slot, now);
+	SaveWatch w;
+	w.slot = slot;
+	w.sent = now;
+	saveWatch_ = w;
 	return true;
+}
+
+// "Gravado" só depois de a câmera responder; sem resposta, o operador fica sabendo que pode não ter gravado.
+void Controller::serviceSave(double now)
+{
+	if (!saveWatch_)
+		return;
+	double age = now - saveWatch_->sent;
+	std::string n = std::to_string(saveWatch_->slot);
+	if (saveWatch_->answered && age >= 0.3) { // espera um instante: uma recusa (erro) chega logo depois do ACK
+		saveWatch_.reset();
+		say("Preset " + n + " gravado na câmera");
+	} else if (age >= 1.5) {
+		saveWatch_.reset();
+		if (ackSupported_)
+			say("A câmera não respondeu: o preset " + n + " pode NÃO ter sido gravado. Confira a conexão e grave de novo.");
+		else
+			say("Preset " + n + " enviado (esta câmera não confirma os comandos).");
+	}
 }
 
 // O preset GANHA do analógico: se ele estiver inclinado, fica ignorado até voltar ao centro.
@@ -578,7 +614,7 @@ bool Controller::needsFastTick() const
 {
 	std::lock_guard<std::recursive_mutex> g(mu_);
 	return sentPan_ || sentTilt_ || sentZoom_ || sentFocus_ || ptRep_.step < kStopSteps ||
-	       zoomRep_.step < kStopSteps || focusRep_.step < kStopSteps || pend_.has_value();
+	       zoomRep_.step < kStopSteps || focusRep_.step < kStopSteps || pend_.has_value() || saveWatch_.has_value();
 }
 
 bool Controller::waitingNeutral() const

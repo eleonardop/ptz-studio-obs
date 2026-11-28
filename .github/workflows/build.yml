@@ -22,6 +22,22 @@ jobs:
           g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/engine-sim-test.cpp $SRC -o sim-tsan
           ./sim-tsan
 
+      - name: Segurança do motor (câmeras e GameSir simulados, com detectores de memória e de threads)
+        run: |
+          CORE="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp"
+          g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -pthread tests/engine-safety-test.cpp $CORE -o safety-asan
+          ./safety-asan
+          g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/engine-safety-test.cpp $CORE -o safety-tsan
+          ./safety-tsan
+
+      - name: Lado OBS/Qt (painel, proteção de cena, configurações) com o OBS simulado
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qt6-base-dev libobs-dev libgl-dev > /dev/null
+          cmake -S tests/plugin-tests -B build-plugin-tests -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-plugin-tests --parallel
+          ASAN_OPTIONS=detect_leaks=0 QT_QPA_PLATFORM=offscreen ./build-plugin-tests/plugin-tests
+
       - name: Medição de desempenho do motor (informativa)
         run: |
           CORE="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp"

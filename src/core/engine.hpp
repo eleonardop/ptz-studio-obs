@@ -57,6 +57,13 @@ enum class HotkeyHold { PanEsquerda, PanDireita, TiltCima, TiltBaixo, ZoomAproxi
 
 class Engine {
 public:
+	// Botão da tela segurado: o painel confirma a cada 100 ms; sem confirmação por este tempo, o motor solta sozinho.
+	static constexpr double kUiLeaseSeconds = 0.6;
+	// Leituras falhas do controle por menos que isto = soluço (Bluetooth/USB), não desconexão.
+	static constexpr double kJoyGlitchSeconds = 0.15;
+	// Controle/atalho com a câmera no ar e "pedir confirmação": repetir dentro deste tempo confirma.
+	static constexpr double kLiveConfirmSeconds = 2.5;
+
 	Engine();
 	~Engine();
 
@@ -70,11 +77,19 @@ public:
 	void setUiArrow(int dx, int dy);  // -1..1 cada (8 direções); 0,0 = soltar
 	void setUiZoom(int dir);
 	void setUiFocus(int dir);
-	void uiRecallPreset(int slot);
-	void uiSavePreset(int slot);
-	void uiHome();
+	// Presets e Home passam pela proteção da câmera no ar:
+	//   Normal = tela sem pergunta, controle ou atalho; Confirmado = o operador respondeu "Sim" na tela;
+	//   Cena = preset automático de cena (tem a proteção própria: Prévia x Programa).
+	enum class Ask { Normal, Confirmado, Cena };
+	bool uiRecallPreset(int slot, Ask ask = Ask::Normal);
+	bool uiSavePreset(int slot);
+	bool uiHome(Ask ask = Ask::Normal);
 	void uiStop();
+	// Verdadeiro quando um preset ou Home da câmera ativa precisa de confirmação agora (no ar + "pedir confirmação").
+	bool needsLiveConfirm() const;
+	bool activeLive() const;
 	void autoFocus(bool on);
+	bool autoFocusOn() const { return autoFocusOn_.load(); }
 	void focusOnePush();
 	void imageStep(bool brightness, int dir); // um passo (botão da tela)
 	void setActiveCamera(const std::string &id);
@@ -107,6 +122,10 @@ private:
 	void workerLoop();
 	void handleAction(Action a, int prm);
 	void post(const std::string &m);
+	bool passLiveGuard(const std::string &key, const std::string &what, Ask ask);
+	void onBackgroundResponse(const std::string &id, const Response &r);
+	void serviceBackground(double now);
+	bool backgroundPending();
 	std::shared_ptr<ViscaClient> activeClient();
 	void sendActive(const Bytes &b);
 	void attachClient(const std::shared_ptr<ViscaClient> &c, const std::string &id);
@@ -116,6 +135,8 @@ private:
 	void reapLater(std::vector<std::shared_ptr<ViscaClient>> &&clients);
 
 	mutable std::mutex mu_;
+	// Ler-alterar-aplicar as configurações é uma operação só (tela, controle e atalhos nunca desfazem a mudança do outro).
+	std::recursive_mutex applyMu_;
 	std::shared_ptr<const Settings> settings_;
 	std::map<std::string, std::shared_ptr<ViscaClient>> clients_;
 	std::mutex txMu_;
@@ -132,7 +153,27 @@ private:
 	RestTracker rest_;
 	bool joyWasConnected_ = false;
 
-	std::atomic<int> uiDx_{0}, uiDy_{0}, uiZoom_{0};
+	std::atomic<int> uiDx_{0}, uiDy_{0}, uiZoom_{0}, uiFocus_{0};
+	std::atomic<double> uiStamp_{0}; // última confirmação do painel de que o botão continua apertado
+	double joyFailSince_ = 0;      // leituras falhas seguidas do controle (só na thread do ciclo)
+
+	// confirmação pelo controle/atalho com a câmera no ar
+	std::mutex confirmMu_;
+	std::string confirmKey_;
+	double confirmUntil_ = 0;
+
+	// presets de cena para câmeras que não são a ativa: confirmação e nova tentativa
+	struct BgRecall {
+		int slot = 0;
+		Bytes packet;
+		double sent = 0;
+		int retries = 0;
+		std::string name;
+	};
+	std::mutex bgMu_;
+	std::map<std::string, BgRecall> bg_;
+	std::set<std::string> ackCams_; // câmeras que já mandaram ACK (sabem confirmar)
+	std::atomic<bool> bgBusy_{false};
 
 	// O ciclo de controle dorme até o próximo passo OU até ser acordado por um comando (tela, atalho, preset).
 	std::mutex wakeMu_;
@@ -172,13 +213,14 @@ private:
 	std::atomic<bool> needBrightRead_{false};
 	std::atomic<bool> expCompOn_{false};
 	double lastImageStep_ = 0;
-	bool autoFocusOn_ = true;
-	bool brightAsked_ = false;
+	std::atomic<bool> autoFocusOn_{true}; // um lugar só para o estado do foco (tela, controle e atalho)
+	std::atomic<bool> brightAsked_{false};
 
 	// zoom
 	std::atomic<double> fastZoomUntil_{0};
-	int zoomMax_ = visca::kDefaultZoomTeleMax;
+	std::atomic<int> zoomMax_{visca::kDefaultZoomTeleMax};
 	int zoomFails_ = 0;
+	int inqWaitMs_ = 400; // espera das consultas (só na thread de trabalho)
 };
 
 } // namespace ptz

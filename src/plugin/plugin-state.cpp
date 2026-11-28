@@ -6,6 +6,7 @@
 #include "../core/perf.hpp"
 
 #include <QElapsedTimer>
+#include <QStringList>
 
 #include <obs.h>
 #include <plugin-support.h>
@@ -15,6 +16,19 @@
 namespace ptz {
 
 static PluginState *g_state = nullptr;
+
+// Fonte renomeada no OBS (sinal global "source_rename", pode vir de qualquer thread):
+// a câmera que usava o nome antigo passa a usar o novo, na thread da tela.
+static void sourceRenameCb(void *data, calldata_t *cd)
+{
+	const char *nn = calldata_string(cd, "new_name");
+	const char *pn = calldata_string(cd, "prev_name");
+	if (!nn || !pn)
+		return;
+	QString to = QString::fromUtf8(nn), from = QString::fromUtf8(pn);
+	auto *self = static_cast<PluginState *>(data);
+	QMetaObject::invokeMethod(self, [self, from, to] { self->onSourceRenamed(from, to); }, Qt::QueuedConnection);
+}
 
 PluginState &PluginState::get()
 {
@@ -56,12 +70,22 @@ void PluginState::start(void *mainWindowHandle)
 	started_ = true;
 	engine_->start(settings_, mainWindowHandle);
 	pollTimer_.start();
+	if (signal_handler_t *sh = obs_get_signal_handler()) {
+		signal_handler_connect(sh, "source_rename", sourceRenameCb, this);
+		renameHooked_ = true;
+	}
 	obs_log(LOG_INFO, "motor iniciado (%d câmera(s))", (int)settings_.cameras.size());
 }
 
 void PluginState::shutdown()
 {
 	pollTimer_.stop();
+	if (renameHooked_) {
+		if (signal_handler_t *sh = obs_get_signal_handler())
+			signal_handler_disconnect(sh, "source_rename", sourceRenameCb, this);
+		renameHooked_ = false;
+	}
+	joinBackground(); // busca/teste de câmera em andamento termina antes (no máximo alguns segundos)
 	if (saveTimer_.isActive()) {
 		saveTimer_.stop();
 		saveNow();
@@ -78,7 +102,18 @@ void PluginState::shutdown()
 
 void PluginState::apply(const Settings &in)
 {
-	settings_ = in;
+	// O controle e os atalhos também mudam a velocidade e a câmera ativa. Se quem chamou não mexeu nesses
+	// campos (valor igual ao que a tela conhecia), vale o valor atual do motor: nada é desfeito sem querer.
+	Settings base = settings_;
+	syncFromEngine();
+	Settings s = in;
+	if (s.motion.panTiltSpeedPercent == base.motion.panTiltSpeedPercent)
+		s.motion.panTiltSpeedPercent = settings_.motion.panTiltSpeedPercent;
+	if (s.motion.zoomSpeedPercent == base.motion.zoomSpeedPercent)
+		s.motion.zoomSpeedPercent = settings_.motion.zoomSpeedPercent;
+	if (s.activeCameraId == base.activeCameraId && s.findCamera(settings_.activeCameraId))
+		s.activeCameraId = settings_.activeCameraId;
+	settings_ = s;
 	settings_.normalize();
 	engine_->applySettings(settings_);
 	saveTimer_.start();
@@ -154,39 +189,81 @@ void PluginState::poll()
 	perf::addUiSeconds(cost.nsecsElapsed() / 1e9);
 }
 
+LiveState PluginState::cameraLiveState(const std::string &cameraId) const
+{
+	const Camera *c = settings_.findCamera(cameraId);
+	if (!c || c->obsSource.empty())
+		return LiveState::Desconhecido;
+	obs_source_t *src = obs_get_source_by_name(c->obsSource.c_str());
+	if (!src)
+		return LiveState::Desconhecido; // fonte apagada ou renomeada sem o plug-in saber
+	bool live = obs_source_active(src);
+	obs_source_release(src);
+	return live ? LiveState::NoAr : LiveState::Fora;
+}
+
 // Quais câmeras estão no ar (fonte visível no Programa). Chamado nos eventos de cena/transição do OBS
 // e pela verificação de reserva de 1 s; só avisa o motor quando algo muda.
 void PluginState::refreshLive()
 {
 	std::set<std::string> live;
+	std::map<std::string, LiveState> states;
+	QStringList warn;
+	std::set<std::string> previewCams; // câmeras com preset automático na Prévia
+	if (settings_.scenePresetsEnabled)
+		for (auto &sp : settings_.scenePresets)
+			if (sp.onPreview)
+				previewCams.insert(sp.cameraId);
 	for (auto &c : settings_.cameras) {
-		if (c.obsSource.empty())
+		LiveState st = cameraLiveState(c.id);
+		states[c.id] = st;
+		if (st == LiveState::NoAr)
+			live.insert(c.id);
+		if (st != LiveState::Desconhecido)
 			continue;
-		obs_source_t *src = obs_get_source_by_name(c.obsSource.c_str());
-		if (src) {
-			if (obs_source_active(src))
-				live.insert(c.id);
-			obs_source_release(src);
-		}
+		if (!c.obsSource.empty())
+			warn << QString("A fonte \"%1\" da câmera %2 não existe no OBS.").arg(qs(c.obsSource), qs(c.name));
+		else if (previewCams.count(c.id))
+			warn << QString("%1: escolha a \"Fonte no OBS\" (sem ela, os presets na Prévia ficam bloqueados).")
+					.arg(qs(c.name));
+	}
+	QString w = warn.join('\n');
+	if (w != sourceWarning_) {
+		sourceWarning_ = w;
+		if (!w.isEmpty())
+			obs_log(LOG_WARNING, "%s", w.toUtf8().constData());
 	}
 	if (live != lastLive_) {
 		lastLive_ = live;
 		engine_->setLiveCameras(live);
 	}
+	retryPendingScenes(states);
 }
 
-bool PluginState::cameraLive(const std::string &cameraId) const
+// Presets de cena que esperavam a câmera sair do ar: enviados quando ela sai, se a cena ainda estiver na Prévia.
+void PluginState::retryPendingScenes(const std::map<std::string, LiveState> &states)
 {
-	const Camera *c = settings_.findCamera(cameraId);
-	if (!c || c->obsSource.empty())
-		return false;
-	bool live = false;
-	obs_source_t *src = obs_get_source_by_name(c->obsSource.c_str());
-	if (src) {
-		live = obs_source_active(src);
-		obs_source_release(src);
+	if (pendingScenes_.empty())
+		return;
+	std::string cur = previewScene_ ? ss(previewScene_()) : std::string();
+	for (auto it = pendingScenes_.begin(); it != pendingScenes_.end();) {
+		auto st = states.find(it->cameraId);
+		LiveState ls = st == states.end() ? LiveState::Desconhecido : st->second;
+		if (it->scene != cur || ls == LiveState::Desconhecido) {
+			it = pendingScenes_.erase(it); // a Prévia mudou: este preset não vale mais
+			continue;
+		}
+		if (ls == LiveState::Fora) {
+			const Camera *cam = settings_.findCamera(it->cameraId);
+			engine_->recallPresetOn(it->cameraId, it->slot);
+			engine_->notify("Cena \"" + it->scene + "\": " + (cam ? cam->name : std::string("câmera")) +
+					" saiu do ar; preset " + std::to_string(it->slot) + " enviado.");
+			obs_log(LOG_INFO, "cena \"%s\": preset %d (depois de a câmera sair do ar)", it->scene.c_str(), it->slot);
+			it = pendingScenes_.erase(it);
+			continue;
+		}
+		++it;
 	}
-	return live;
 }
 
 void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool studioMode)
@@ -194,6 +271,11 @@ void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool st
 	if (!settings_.scenePresetsEnabled || sceneName.isEmpty())
 		return;
 	std::string name = ss(sceneName);
+	if (preview) {
+		// outra cena entrou na Prévia: presets que esperavam pela anterior não valem mais
+		for (auto it = pendingScenes_.begin(); it != pendingScenes_.end();)
+			it = it->scene != name ? pendingScenes_.erase(it) : std::next(it);
+	}
 	for (auto &sp : settings_.scenePresets) {
 		if (sp.scene != name)
 			continue;
@@ -201,16 +283,93 @@ void PluginState::onSceneChanged(bool preview, const QString &sceneName, bool st
 		bool wantPreview = sp.onPreview && studioMode;
 		if (wantPreview != preview)
 			continue;
-		if (preview && cameraLive(sp.cameraId)) {
-			// a câmera desta cena está no ar agora: mover mostraria o movimento na transmissão
+		if (preview) {
 			const Camera *cam = settings_.findCamera(sp.cameraId);
-			engine_->notify("Cena \"" + name + "\": " + (cam ? cam->name : std::string("câmera")) +
-					" está no ar; o preset " + std::to_string(sp.slot) + " não foi enviado.");
-			continue;
+			std::string camName = cam ? cam->name : std::string("câmera");
+			LiveState ls = cameraLiveState(sp.cameraId);
+			if (ls == LiveState::NoAr) {
+				// a câmera desta cena está no ar agora: mover mostraria o movimento na transmissão
+				bool queued = false;
+				for (auto &p : pendingScenes_)
+					if (p.scene == name && p.cameraId == sp.cameraId) {
+						p.slot = sp.slot;
+						queued = true;
+					}
+				if (!queued)
+					pendingScenes_.push_back(PendingScene{name, sp.cameraId, sp.slot});
+				engine_->notify("Cena \"" + name + "\": " + camName + " está no ar; o preset " +
+						std::to_string(sp.slot) + " vai quando ela sair do ar.");
+				continue;
+			}
+			if (ls == LiveState::Desconhecido) {
+				// sem saber se a câmera está no ar, não arrisca mover a imagem da transmissão
+				engine_->notify("Cena \"" + name + "\": preset " + std::to_string(sp.slot) +
+						" NÃO enviado. Escolha a \"Fonte no OBS\" de " + camName +
+						" (Configurações › Câmeras) para o plug-in saber quando ela está no ar.");
+				obs_log(LOG_WARNING, "cena \"%s\": preset %d bloqueado (fonte da câmera desconhecida)", name.c_str(),
+					sp.slot);
+				continue;
+			}
 		}
 		engine_->recallPresetOn(sp.cameraId, sp.slot);
 		obs_log(LOG_INFO, "cena \"%s\": preset %d", name.c_str(), sp.slot);
 	}
+}
+
+void PluginState::onSourceRenamed(const QString &from, const QString &to)
+{
+	std::string f = ss(from), t = ss(to);
+	if (f.empty() || f == t)
+		return;
+	Settings s = settings();
+	std::vector<std::string> names;
+	for (auto &c : s.cameras)
+		if (c.obsSource == f) {
+			c.obsSource = t;
+			names.push_back(c.name);
+		}
+	if (names.empty())
+		return;
+	apply(s);
+	for (auto &n : names)
+		engine_->notify("Fonte renomeada no OBS: " + n + " agora usa \"" + t + "\".");
+	obs_log(LOG_INFO, "fonte \"%s\" renomeada para \"%s\": configuração da câmera atualizada", f.c_str(), t.c_str());
+}
+
+void PluginState::runInBackground(std::function<void()> fn)
+{
+	std::lock_guard<std::mutex> g(tasksMu_);
+	for (auto it = tasks_.begin(); it != tasks_.end();) {
+		if (it->done->load()) {
+			if (it->th.joinable())
+				it->th.join();
+			it = tasks_.erase(it);
+		} else
+			++it;
+	}
+	Task t;
+	t.done = std::make_shared<std::atomic<bool>>(false);
+	auto done = t.done;
+	t.th = std::thread([fn = std::move(fn), done] {
+		try {
+			fn();
+		} catch (...) {
+		}
+		done->store(true);
+	});
+	tasks_.push_back(std::move(t));
+}
+
+void PluginState::joinBackground()
+{
+	std::vector<Task> tasks;
+	{
+		std::lock_guard<std::mutex> g(tasksMu_);
+		tasks.swap(tasks_);
+	}
+	for (auto &t : tasks)
+		if (t.th.joinable())
+			t.th.join();
 }
 
 } // namespace ptz

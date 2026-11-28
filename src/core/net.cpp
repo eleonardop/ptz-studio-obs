@@ -428,20 +428,31 @@ bool ViscaClient::inquire(const Bytes &inquiry, int timeoutMs, Response &out, st
 		inqAccept_ = std::move(accept);
 		inqSeq_ = -1;
 	}
+	double asked = monoNow();
 	long long seq = sendRaw(inquiry, PayloadType::Inquiry);
 	std::unique_lock<std::mutex> lk(inqMu_);
 	inqSeq_ = seq;
 	bool ok = inqCv_.wait_for(lk, std::chrono::milliseconds(std::max(50, timeoutMs)),
 				  [&] { return inqDone_ || !running_; }) &&
 		  inqDone_;
-	if (ok)
+	if (ok) {
 		out = inqResult_;
+		rtt_ = (monoNow() - asked) * 1000.0; // tempo de resposta real (o painel mostra)
+	}
 	inqActive_ = false;
 	lk.unlock();
 	if (!ok && running_) {
-		// resposta atrasada não pode ser confundida com a da próxima consulta
+		// Resposta atrasada não pode ser confundida com a da próxima consulta. No VISCA over IP o número de
+		// sequência separa as respostas; no UDP puro não há como saber de qual pergunta ela é: espera-se até
+		// 1 s depois do envio, para a atrasada chegar sem ninguém esperando (e ser ignorada).
+		Transport t;
+		{
+			std::lock_guard<std::mutex> g(mu_);
+			t = cam_.transport;
+		}
+		int guard = t == Transport::UdpPuro ? std::max(120, 1000 - std::max(50, timeoutMs)) : 120;
 		std::unique_lock<std::mutex> sl(stopMu_);
-		stopCv_.wait_for(sl, std::chrono::milliseconds(120), [&] { return !running_.load(); });
+		stopCv_.wait_for(sl, std::chrono::milliseconds(guard), [&] { return !running_.load(); });
 	}
 	return ok;
 }

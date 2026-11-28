@@ -1,4 +1,31 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.1.0)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.1.1)
+
+## Versão 1.1.1: correções da auditoria técnica da 1.1.0
+
+Os números são os dos problemas do relatório da auditoria. Cada correção tem um teste automático, que falhava na 1.1.0.
+
+| # | Problema na 1.1.0 | Correção | Teste |
+|---|---|---|---|
+| 1 | Sem "Fonte no OBS" (ou com a fonte renomeada), o preset de cena na Prévia ia para a câmera que estava no ar | Na dúvida, a câmera conta como no ar: o preset não é enviado e o painel mostra um aviso laranja. Fonte renomeada no OBS é acompanhada sozinha | `plugin-tests` [A], [C] |
+| 2 | Um clique no centro das setas mandava a câmera ao Home | Home só segurando meio segundo | `plugin-tests` [E] |
+| 3 | Seta podia ficar presa se a janela perdesse o foco | O painel confere a cada 100 ms e solta tudo se a janela perder o foco, abrir uma janela por cima ou o botão do mouse já estiver solto | `plugin-tests` [F], [G], [H] |
+| 1b | Preset e Home moviam a câmera no ar sem aviso | Nova opção "Presets e Home no ar": pedir confirmação (padrão), bloquear ou permitir | `engine-safety-test` [9], `plugin-tests` [J] |
+| 4, 5 | Zoom parado de 1% a 10%; gatilhos ignoravam a % | A % do zoom vale na velocidade de saída, para todos os comandos de zoom | `core-tests` |
+| 6 | Uma leitura falha do GameSir virava desconexão | Falhas por menos de 0,15 s só pulam a leitura; acima disso, desconexão e parada | `engine-safety-test` [4] |
+| 7 | Combinação dependia da ordem dos botões | Vale a combinação em qualquer ordem; o botão sozinho espera 0,15 s (Parar nunca espera) | `core-tests` |
+| 8 | Tela e controle mudando configurações juntos perdiam mudanças (50 de 150) | Ler-alterar-aplicar numa trava só; a velocidade mudada pelo controle não é desfeita pela tela nem pela janela de configurações | `engine-safety-test` [7] |
+| 9 | "Gravado na câmera" sem conexão | Sem conexão: "NÃO foi gravado"; "gravado" só depois da resposta da câmera | `core-tests`, `engine-safety-test` [10] |
+| 10 | Vigia de 600 ms nunca disparava | O painel confirma o botão a cada 100 ms; sem confirmação por 0,6 s, o motor para sozinho (também se a tela do OBS travar) | `core-tests`, `engine-safety-test` [8], `plugin-tests` [I] |
+| 11 | Preset de cena bloqueado nunca era reenviado; câmera que não é a ativa não confirmava | Preset bloqueado espera a câmera sair do ar (se a cena ainda estiver na Prévia); câmera não ativa recebe até 3 envios e o painel avisa sem resposta | `plugin-tests` [B], `engine-safety-test` [11] |
+| 14 | Estado do foco automático em 3 lugares, com acessos simultâneos sem proteção | Um lugar só (o motor); o botão AF acompanha o controle e os atalhos | `engine-safety-test` [13] (ThreadSanitizer), `plugin-tests` [K] |
+| 15 | Arquivo principal ausente com cópia .bak: padrões carregados | A cópia de segurança vale também quando o arquivo principal some | `plugin-tests` [D] |
+| 16 | Atalhos gravados só ao fechar o OBS | Gravados 1 s depois de mudar | (só no OBS real) |
+| 17 | Busca e teste de câmera em threads soltas | O OBS espera essas tarefas terminarem antes de fechar | (só no OBS real) |
+| 18 | UDP puro: resposta atrasada lida como outra (brilho lido 0 em vez de 55) | Espera de 1 s depois de uma consulta sem resposta; formato do brilho conferido; tempo de espera acompanha a câmera (câmera com 600 ms de atraso volta a ter o zoom lido) | `engine-safety-test` [5], [12] |
+
+Ainda pendentes (grupos 3 e 4 do plano): ações próprias para o Stream Deck (12), mais de uma fonte por câmera (13),
+ONVIF em todas as placas de rede (19), 100% de Pan/Tilt = velocidade máxima da câmera (20), instalador assinado (21),
+timer de alta resolução e aviso de USB do Windows (desempenho).
 
 ## 1. O que foi feito
 
@@ -47,7 +74,7 @@ reenvio de presets, "segurar para confirmar" no Home e no Gravar preset.
 
 ## 2. Testes automáticos (rodam a cada envio ao GitHub)
 
-**Lógica (Linux e Windows), 21 testes, 87 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets e funções de velocidade):
+**Lógica (Linux e Windows), 25 testes, 143 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets, funções de velocidade, zoom em qualquer %, combinações em qualquer ordem, vigia e confirmação da gravação):
 
 * bytes VISCA de pan/tilt/zoom/preset/Home, cabeçalho do VISCA over IP e leitura das respostas;
 * analógico para a direita move só o Pan; ao soltar, a parada sai no mesmo ciclo e é reforçada e depois termina;
@@ -68,6 +95,16 @@ descoberta de porta e protocolo, a conexão, que a seta da direita gera comandos
 parada e o reforço, a leitura da posição do zoom e o preset por cena. O mesmo teste roda com os detectores de erros de
 memória (AddressSanitizer) e de concorrência entre threads (ThreadSanitizer), sem nenhum problema encontrado.
 
+**Segurança do motor com câmeras e GameSir SIMULADOS (Linux), 13 cenários, com AddressSanitizer e ThreadSanitizer:**
+fechar o OBS em movimento, queda de rede, GameSir desconectando, soluços do GameSir, câmera lenta (600 ms), troca
+rápida de câmera, tela e controle mudando configurações juntos, painel travado com a seta apertada, presets e Home com
+a câmera no ar, gravar com e sem conexão, preset de cena para outra câmera, resposta atrasada no UDP puro e foco
+chamado por duas threads (`tests/engine-safety-test.cpp`).
+
+**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 11 grupos, 29 verificações:** proteção de cena na Prévia (com e
+sem fonte, fonte renomeada), preset esperando a câmera sair do ar, Home só segurando, seta segurada com perda de foco,
+janela por cima e tela travada, confirmação no ar, foco automático e arquivo de configurações (`tests/plugin-tests`).
+
 **Compilação:** o plug-in inteiro também compila sem erros e sem avisos no Linux (OBS 30 / Qt 6.4), além do Windows
 pelo GitHub Actions.
 
@@ -81,7 +118,7 @@ Nenhum destes foi simulado ou dado como aprovado. Eles precisam ser feitos no PC
 | 2 | Pesquisa ONVIF | Configurações > Procurar câmeras na rede | A LJ510 aparece (depende de a câmera anunciar ONVIF e de o roteador permitir multicast) |
 | 3 | Porta e protocolo | Descobrir porta e protocolo com o IP da câmera | Pelo menos uma combinação "respondeu" |
 | 4 | Setas do painel | Segurar cada uma das 8 setas | A câmera vai na direção certa e para ao soltar |
-| 5 | Home | Clicar na casinha | A câmera vai para a posição inicial |
+| 5 | Home | Clicar rápido na casinha; depois segurar meio segundo | O clique rápido não faz nada; segurando, a câmera vai para a posição inicial |
 | 6 | GameSir por USB e por Bluetooth | Ligar o controle | "Controle: …" no painel; eixos se mexendo na leitura ao vivo |
 | 7 | Movimento gradual | Inclinar o analógico aos poucos | Velocidade proporcional, partida suave, sem tranco |
 | 8 | Sem diagonal / sem inversão | Mover só na horizontal e só na vertical | Nenhum eixo extra; cima = cima |
@@ -99,7 +136,13 @@ Nenhum destes foi simulado ou dado como aprovado. Eles precisam ser feitos no PC
 | 19 | Lista de presets | Um clique numa linha; depois duplo clique | Um clique só seleciona; duplo clique move a câmera |
 | 20 | + Novo / Gravar / Renomear / − | Criar, regravar, renomear e tirar um preset | Lista atualizada; a câmera grava a posição |
 | 21 | Velocidade pelo controle | Mapear "Velocidade Pan/Tilt +" num botão (ou combinação) e apertar | A barra do painel sobe 10% e a câmera fica mais rápida |
-| 22 | Configuração antiga | Instalar sobre a 1.0.x | Os presets 1 a 12 viram a lista, com os nomes que já tinham |
+| 22 | Configuração antiga | Instalar sobre a 1.0.x ou 1.1.0 | Os presets e as configurações continuam |
+| 23 | Seta presa | Segurar uma seta e dar Alt+Tab | A câmera para na hora |
+| 24 | Câmera no ar | Com a câmera no Programa, duplo clique num preset; no GameSir, apertar o botão do preset | No painel aparece a pergunta ("Não" não move); no GameSir, só move apertando de novo em até 2 s |
+| 25 | Sem "Fonte no OBS" | Apagar a fonte da câmera e pôr na Prévia uma cena com preset | Preset não enviado; aviso laranja no painel |
+| 26 | Gravar sem rede | Tirar o cabo da câmera e clicar em Gravar | "NÃO foi gravado" |
+| 27 | Soluço do Bluetooth | Mover pelo GameSir por Bluetooth longe do PC | Nenhum tranco nem "Controle desconectado" em falhas curtas |
+| 28 | Atalhos | Mudar um atalho e fechar o OBS pelo Gerenciador de Tarefas | O atalho continua lá ao abrir o OBS |
 
 ## 4. Limitações conhecidas
 

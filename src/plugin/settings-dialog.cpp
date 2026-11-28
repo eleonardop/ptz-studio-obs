@@ -180,6 +180,11 @@ void SettingsDialog::applyNow()
 				s_.presetNames.push_back(p);
 		if (s_.findCamera(cur.activeCameraId))
 			s_.activeCameraId = cur.activeCameraId;
+		// velocidade mudada pelo controle/atalho com a janela aberta: só troca se o campo foi mexido aqui
+		if (s_.motion.panTiltSpeedPercent == loadedPt_)
+			s_.motion.panTiltSpeedPercent = cur.motion.panTiltSpeedPercent;
+		if (s_.motion.zoomSpeedPercent == loadedZoom_)
+			s_.motion.zoomSpeedPercent = cur.motion.zoomSpeedPercent;
 	}
 	PluginState::get().apply(s_);
 	s_ = PluginState::get().settings(); // já normalizado
@@ -390,7 +395,7 @@ void SettingsDialog::testCamera()
 	testBtn_->setEnabled(false);
 	probeResult_->setText("Testando " + ip + "...");
 	QPointer<SettingsDialog> self(this);
-	std::thread([self, ip, addr, extra] {
+	PluginState::get().runInBackground([self, ip, addr, extra] {
 		auto res = discovery::probeCamera(ss(ip), addr, 700, extra);
 		QMetaObject::invokeMethod(qApp, [self, res, ip] {
 			if (!self)
@@ -420,7 +425,7 @@ void SettingsDialog::testCamera()
 			}
 			self->probeResult_->setText(txt);
 		});
-	}).detach();
+	});
 }
 
 void SettingsDialog::searchCameras()
@@ -430,7 +435,7 @@ void SettingsDialog::searchCameras()
 	found_->show();
 	probeResult_->setText("Procurando câmeras na rede (ONVIF)... isso leva alguns segundos.");
 	QPointer<SettingsDialog> self(this);
-	std::thread([self] {
+	PluginState::get().runInBackground([self] {
 		auto ips = discovery::onvifProbe(3000);
 		std::vector<ProbeResult> hits;
 		std::vector<std::string> silent;
@@ -477,7 +482,7 @@ void SettingsDialog::searchCameras()
 				self->probeResult_->setText(QString("%1 dispositivo(s) encontrado(s). Selecione um para adicionar.")
 								    .arg(ips.size()));
 		});
-	}).detach();
+	});
 }
 
 // ---------------------------------------------------------------- controle
@@ -782,8 +787,8 @@ QWidget *SettingsDialog::buildMotion()
 	lockAxis_ = new QCheckBox("Mover só um eixo por vez (nunca diagonal)", g);
 	ptPercent_ = spin(1, 100, 65, " %");
 	zoomPercent_ = spin(1, 100, 60, " %");
-	zoomPercent_->setToolTip("Velocidade do zoom pelos botões do painel, botões do controle e atalhos (os gatilhos "
-				 "seguem a pressão).");
+	zoomPercent_->setToolTip("Velocidade do zoom em todos os comandos: botões do painel, botões e gatilhos do "
+				 "controle e atalhos (os gatilhos continuam seguindo a pressão, dentro deste limite).");
 	reduceZoom_ = new QCheckBox("Pan/Tilt mais lento conforme o zoom fecha", g);
 	reduceMin_ = spin(5, 100, 25, " %");
 	reduceMin_->setToolTip("Quanto da velocidade de Pan/Tilt sobra com o zoom no máximo.");
@@ -791,7 +796,7 @@ QWidget *SettingsDialog::buildMotion()
 	f->addRow("Prioridade de eixo:", priority_);
 	f->addRow(lockAxis_);
 	f->addRow("Velocidade de Pan/Tilt:", ptPercent_);
-	f->addRow("Velocidade de Zoom (botões):", zoomPercent_);
+	f->addRow("Velocidade de Zoom:", zoomPercent_);
 	f->addRow(reduceZoom_);
 	f->addRow("Velocidade no zoom máximo:", reduceMin_);
 	v->addWidget(g);
@@ -887,6 +892,13 @@ QWidget *SettingsDialog::buildScenes()
 	lf->addRow(liveWarn_);
 	lf->addRow(liveLimit_);
 	lf->addRow("Velocidade no ar:", livePercent_);
+	liveGuard_ = new QComboBox(lg);
+	liveGuard_->addItem("Pedir confirmação (recomendado)", (int)LiveGuard::Confirmar);
+	liveGuard_->addItem("Bloquear", (int)LiveGuard::Bloquear);
+	liveGuard_->addItem("Permitir sem perguntar", (int)LiveGuard::Permitir);
+	liveGuard_->setToolTip("Preset e Home movem a imagem da transmissão. Pedir confirmação: na tela aparece uma "
+			       "pergunta; no controle e nos atalhos, aperte o mesmo botão de novo em até 2 segundos.");
+	lf->addRow("Presets e Home no ar:", liveGuard_);
 	lf->addRow(hint("Para isto funcionar, escolha na aba Câmeras a \"Fonte no OBS\" de cada câmera. A câmera conta "
 			"como no ar quando essa fonte aparece no Programa."));
 	v->addWidget(lg);
@@ -992,6 +1004,8 @@ void SettingsDialog::loadAll()
 	lockAxis_->setChecked(s_.motion.lockSingleAxis);
 	ptPercent_->setValue(s_.motion.panTiltSpeedPercent);
 	zoomPercent_->setValue(s_.motion.zoomSpeedPercent);
+	loadedPt_ = s_.motion.panTiltSpeedPercent;
+	loadedZoom_ = s_.motion.zoomSpeedPercent;
 	reduceZoom_->setChecked(s_.motion.reducePanTiltWithZoom);
 	reduceMin_->setValue(s_.motion.zoomReductionMinPercent);
 
@@ -1000,6 +1014,7 @@ void SettingsDialog::loadAll()
 	liveWarn_->setChecked(s_.liveWarning);
 	liveLimit_->setChecked(s_.liveLimitSpeed);
 	livePercent_->setValue(s_.liveSpeedPercent);
+	selectData(liveGuard_, (int)s_.liveGuard);
 }
 
 void SettingsDialog::storeAll()
@@ -1031,6 +1046,7 @@ void SettingsDialog::storeAll()
 	s_.liveWarning = liveWarn_->isChecked();
 	s_.liveLimitSpeed = liveLimit_->isChecked();
 	s_.liveSpeedPercent = livePercent_->value();
+	s_.liveGuard = (LiveGuard)liveGuard_->currentData().toInt();
 }
 
 // ---------------------------------------------------------------- abrir

@@ -12,6 +12,8 @@ namespace ptz {
 
 enum class Curve { Linear = 0, Progressiva = 1, Suave = 2, Agressiva = 3 };
 enum class AxisPriority { Nenhuma = 0, Horizontal = 1, Vertical = 2 };
+// Presets e Home da câmera que está no ar (eles movem a imagem da transmissão).
+enum class LiveGuard { Permitir = 0, Confirmar = 1, Bloquear = 2 };
 
 enum class Action {
 	Nenhuma = 0,
@@ -93,7 +95,7 @@ struct MotionSettings {
 	AxisPriority priority = AxisPriority::Nenhuma;
 	bool lockSingleAxis = false;
 	int panTiltSpeedPercent = 65; // 1..100
-	int zoomSpeedPercent = 60;    // 1..100 (botões da tela e atalhos)
+	int zoomSpeedPercent = 60;    // 1..100 (todo comando de zoom: tela, botões, gatilhos e atalhos)
 	bool reducePanTiltWithZoom = true;
 	int zoomReductionMinPercent = 25; // 5..100
 	MotionSettings()
@@ -165,6 +167,7 @@ struct Settings {
 	bool liveWarning = true;
 	bool liveLimitSpeed = true;
 	int liveSpeedPercent = 60; // 10..100: velocidade de pan/tilt/zoom que sobra com a câmera no ar
+	LiveGuard liveGuard = LiveGuard::Confirmar; // presets e Home com a câmera no ar
 	int holdMs = 500;          // botões do controle "segurar para confirmar" (Home, gravar preset)
 
 	static Settings createDefault();

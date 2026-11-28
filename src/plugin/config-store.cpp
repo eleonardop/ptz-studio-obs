@@ -133,6 +133,7 @@ QJsonObject settingsToJson(const Settings &s)
 	root["liveWarning"] = s.liveWarning;
 	root["liveLimitSpeed"] = s.liveLimitSpeed;
 	root["liveSpeedPercent"] = s.liveSpeedPercent;
+	root["liveGuard"] = (int)s.liveGuard;
 	return root;
 }
 
@@ -224,6 +225,7 @@ Settings settingsFromJson(const QJsonObject &root)
 	s.liveWarning = root.value("liveWarning").toBool(true);
 	s.liveLimitSpeed = root.value("liveLimitSpeed").toBool(true);
 	s.liveSpeedPercent = root.value("liveSpeedPercent").toInt(s.liveSpeedPercent);
+	s.liveGuard = (LiveGuard)root.value("liveGuard").toInt((int)s.liveGuard);
 	s.normalize();
 	return s;
 }
@@ -278,13 +280,17 @@ Settings loadSettingsFile(const QString &path, QString *warning)
 	Settings s;
 	if (tryLoad(path, s))
 		return s;
-	if (QFile::exists(path) && tryLoad(path + ".bak", s)) {
+	bool mainExists = QFile::exists(path);
+	// arquivo principal danificado OU ausente (apagado, antivírus, disco): a cópia de segurança vale nos dois casos
+	if (tryLoad(path + ".bak", s)) {
 		if (warning)
-			*warning = "O arquivo de configurações estava danificado; a cópia de segurança foi usada.";
+			*warning = mainExists
+					   ? "O arquivo de configurações estava danificado; a cópia de segurança (.bak) foi usada."
+					   : "O arquivo de configurações não foi encontrado; a cópia de segurança (.bak) foi usada.";
 		return s;
 	}
-	if (QFile::exists(path) && warning)
-		*warning = "O arquivo de configurações estava danificado; os padrões foram carregados.";
+	if (mainExists && warning)
+		*warning = "O arquivo de configurações estava danificado e não havia cópia de segurança; os padrões foram carregados.";
 	return Settings::createDefault();
 }
 

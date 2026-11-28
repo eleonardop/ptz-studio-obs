@@ -6,9 +6,13 @@
 
 #include "../core/perf.hpp"
 
+#include <QApplication>
 #include <QDockWidget>
 #include <QElapsedTimer>
+#include <QGuiApplication>
+#include <QInputDevice>
 #include <QMainWindow>
+#include <QMouseEvent>
 #include <QEvent>
 #include <QFrame>
 #include <QGridLayout>
@@ -116,6 +120,17 @@ const char *linkColor(LinkState s)
 
 } // namespace
 
+bool askLiveConfirm(QWidget *parent, const QString &what)
+{
+	auto st = PluginState::get().engine().status();
+	QString cam = st.cameraName.empty() ? QString("A câmera") : qs(st.cameraName);
+	auto r = QMessageBox::question(parent, "Câmera no ar",
+				       QString("%1 está no ar.\n\n%2 mesmo assim? A imagem da transmissão vai se mover.")
+					       .arg(cam, what),
+				       QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+	return r == QMessageBox::Yes;
+}
+
 // ================================================================ painel de controle
 
 PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
@@ -140,7 +155,8 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	grid->setContentsMargins(0, 0, 0, 0);
 	grid->setSpacing(3);
 	static const int dirs[9][2] = {{-1, 1}, {0, 1}, {1, 1}, {-1, 0}, {0, 0}, {1, 0}, {-1, -1}, {0, -1}, {1, -1}};
-	static const char *tips[9] = {"Cima e esquerda", "Cima", "Cima e direita", "Esquerda", "Posição inicial (Home)",
+	static const char *tips[9] = {"Cima e esquerda", "Cima", "Cima e direita", "Esquerda",
+				      "Posição inicial (Home): segure meio segundo",
 				      "Direita", "Baixo e esquerda", "Baixo", "Baixo e direita"};
 	for (int i = 0; i < 9; i++) {
 		auto *b = new QToolButton(arrowsBox_);
@@ -153,13 +169,24 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 		grid->addWidget(b, i / 3, i % 3);
 		int dx = dirs[i][0], dy = dirs[i][1];
 		if (i == 4) {
-			connect(b, &QToolButton::clicked, this, [] { PluginState::get().engine().uiHome(); });
+			// Home no meio das setas: um clique sem querer não pode mandar a câmera embora. Só segurando.
+			connect(b, &QToolButton::pressed, this, &PtzDock::homePressed);
+			connect(b, &QToolButton::released, this, &PtzDock::homeReleased);
 		} else {
-			connect(b, &QToolButton::pressed, this,
-				[dx, dy] { PluginState::get().engine().setUiArrow(dx, dy); });
-			connect(b, &QToolButton::released, this, [] { PluginState::get().engine().setUiArrow(0, 0); });
+			b->installEventFilter(this);
+			connect(b, &QToolButton::pressed, this, [this, b, dx, dy] { startHold(b, HoldKind::Seta, dx, dy); });
+			connect(b, &QToolButton::released, this, [this, b] { endHold(b); });
 		}
 	}
+	homeTimer_.setInterval(50);
+	connect(&homeTimer_, &QTimer::timeout, this, &PtzDock::homeTick);
+	holdTimer_.setInterval(100);
+	connect(&holdTimer_, &QTimer::timeout, this, &PtzDock::checkHolds);
+	// janela do OBS perdeu o foco (Alt+Tab, aviso do Windows, outro programa): solta na hora
+	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState st) {
+		if (st != Qt::ApplicationActive && !holds_.empty())
+			dropHolds("A janela do OBS perdeu o foco: botão solto por segurança.");
+	});
 
 	// zoom
 	zoomBox_ = new QWidget(this);
@@ -176,10 +203,12 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 		b->setMinimumWidth(40);
 		b->setMaximumWidth(56);
 	}
-	connect(zoomIn_, &QToolButton::pressed, this, [] { PluginState::get().engine().setUiZoom(1); });
-	connect(zoomIn_, &QToolButton::released, this, [] { PluginState::get().engine().setUiZoom(0); });
-	connect(zoomOut_, &QToolButton::pressed, this, [] { PluginState::get().engine().setUiZoom(-1); });
-	connect(zoomOut_, &QToolButton::released, this, [] { PluginState::get().engine().setUiZoom(0); });
+	for (auto *b : {zoomIn_, zoomOut_}) {
+		b->installEventFilter(this);
+		int dir = b == zoomIn_ ? 1 : -1;
+		connect(b, &QToolButton::pressed, this, [this, b, dir] { startHold(b, HoldKind::Zoom, dir, 0); });
+		connect(b, &QToolButton::released, this, [this, b] { endHold(b); });
+	}
 	zoomInfo_ = smallLabel("Z —", zoomBox_);
 	zoomInfo_->setAlignment(Qt::AlignCenter);
 	zoomInfo_->setToolTip("Posição do zoom lida da câmera (e a redução de velocidade de Pan/Tilt, se estiver agindo)");
@@ -204,7 +233,7 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 		s->setMinimumWidth(60);
 	}
 	ptSpeed_->setToolTip("Velocidade máxima de Pan/Tilt");
-	zoomSpeed_->setToolTip("Velocidade do zoom pelos botões e atalhos");
+	zoomSpeed_->setToolTip("Velocidade do zoom (botões da tela, botões e gatilhos do controle, atalhos)");
 	ptLbl_ = new QLabel(speedBox_);
 	zoomLbl_ = new QLabel(speedBox_);
 	ptLbl_->setMinimumWidth(34);
@@ -221,7 +250,12 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	msg_ = new QLabel(speedBox_);
 	msg_->setWordWrap(true);
 	msg_->setStyleSheet("QLabel{color:#4aa3ff;font-size:8pt;}");
+	warn_ = new QLabel(speedBox_);
+	warn_->setWordWrap(true);
+	warn_->setStyleSheet("QLabel{color:#ef6c00;font-size:8pt;}");
+	warn_->hide();
 	sv->addWidget(status_);
+	sv->addWidget(warn_);
 	sv->addWidget(msg_);
 	speedApply_.setSingleShot(true);
 	speedApply_.setInterval(250);
@@ -265,10 +299,12 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 	ig->addWidget(brPlus_, 1, 2);
 	ig->addWidget(exMinus_, 1, 3);
 	ig->addWidget(exPlus_, 1, 4);
-	connect(focusNear_, &QToolButton::pressed, this, [] { PluginState::get().engine().setUiFocus(-1); });
-	connect(focusNear_, &QToolButton::released, this, [] { PluginState::get().engine().setUiFocus(0); });
-	connect(focusFar_, &QToolButton::pressed, this, [] { PluginState::get().engine().setUiFocus(1); });
-	connect(focusFar_, &QToolButton::released, this, [] { PluginState::get().engine().setUiFocus(0); });
+	for (auto *b : {focusNear_, focusFar_}) {
+		b->installEventFilter(this);
+		int dir = b == focusFar_ ? 1 : -1;
+		connect(b, &QToolButton::pressed, this, [this, b, dir] { startHold(b, HoldKind::Foco, dir, 0); });
+		connect(b, &QToolButton::released, this, [this, b] { endHold(b); });
+	}
 	connect(afBtn_, &QToolButton::toggled, this, [](bool on) { PluginState::get().engine().autoFocus(on); });
 	connect(onePush_, &QToolButton::clicked, this, [this] {
 		PluginState::get().engine().focusOnePush();
@@ -321,7 +357,10 @@ void PtzDock::changeEvent(QEvent *e)
 
 void PtzDock::hideEvent(QHideEvent *e)
 {
+	if (!holds_.empty())
+		dropHolds(QString());
 	releaseAll(); // painel escondido no meio de um clique: a câmera nunca fica andando
+	homeTimer_.stop();
 	timer_.stop(); // painel fechado/escondido atrás de outra aba: zero trabalho na tela do OBS
 	QWidget::hideEvent(e);
 }
@@ -432,6 +471,175 @@ void PtzDock::releaseAll()
 	e.setUiArrow(0, 0);
 	e.setUiZoom(0);
 	e.setUiFocus(0);
+}
+
+// Guarda se o clique que vai começar veio de um mouse de verdade (não de toque ou de caneta):
+// só nesse caso o estado do botão do mouse serve para conferir se ele continua apertado.
+bool PtzDock::eventFilter(QObject *o, QEvent *e)
+{
+	if (e->type() == QEvent::MouseButtonPress) {
+		auto *me = static_cast<QMouseEvent *>(e);
+		const QInputDevice *dev = me->device();
+		nextPressByMouse_ = e->spontaneous() && me->button() == Qt::LeftButton &&
+				    (!dev || dev->type() == QInputDevice::DeviceType::Mouse);
+	}
+	return QWidget::eventFilter(o, e);
+}
+
+void PtzDock::sendHold(const Hold &h)
+{
+	auto &e = PluginState::get().engine();
+	switch (h.kind) {
+	case HoldKind::Seta:
+		e.setUiArrow(h.a, h.b);
+		break;
+	case HoldKind::Zoom:
+		e.setUiZoom(h.a);
+		break;
+	case HoldKind::Foco:
+		e.setUiFocus(h.a);
+		break;
+	}
+}
+
+void PtzDock::startHold(QToolButton *b, HoldKind kind, int a, int bb)
+{
+	holds_.erase(std::remove_if(holds_.begin(), holds_.end(), [b](const Hold &h) { return h.button == b; }),
+		     holds_.end());
+	Hold h;
+	h.button = b;
+	h.kind = kind;
+	h.a = a;
+	h.b = bb;
+	h.byMouse = nextPressByMouse_;
+	nextPressByMouse_ = false;
+	holds_.push_back(h);
+	sendHold(h);
+	if (!holdTimer_.isActive())
+		holdTimer_.start();
+}
+
+void PtzDock::endHold(QToolButton *b)
+{
+	HoldKind kind = HoldKind::Seta;
+	bool found = false;
+	for (auto it = holds_.begin(); it != holds_.end(); ++it)
+		if (it->button == b) {
+			kind = it->kind;
+			found = true;
+			holds_.erase(it);
+			break;
+		}
+	auto &e = PluginState::get().engine();
+	bool sameKindLeft = false;
+	for (auto &h : holds_)
+		if (h.kind == kind)
+			sameKindLeft = true;
+	if (!found || !sameKindLeft) {
+		if (kind == HoldKind::Seta || !found)
+			e.setUiArrow(0, 0);
+		if (kind == HoldKind::Zoom || !found)
+			e.setUiZoom(0);
+		if (kind == HoldKind::Foco || !found)
+			e.setUiFocus(0);
+	}
+	if (holds_.empty())
+		holdTimer_.stop();
+}
+
+// A cada 100 ms com um botão apertado: confere que ele continua mesmo apertado e confirma ao motor.
+void PtzDock::checkHolds()
+{
+	if (holds_.empty()) {
+		holdTimer_.stop();
+		return;
+	}
+	QString why;
+	if (QGuiApplication::applicationState() != Qt::ApplicationActive)
+		why = "A janela do OBS perdeu o foco: botão solto por segurança.";
+	else if (QApplication::activeModalWidget() || QApplication::activePopupWidget())
+		why = "Uma janela abriu por cima do painel: botão solto por segurança.";
+	else if (!isVisible())
+		why = QStringLiteral(" ");
+	for (auto &h : holds_) {
+		if (!why.isEmpty())
+			break;
+		if (!h.button->isDown())
+			why = "Botão solto por segurança.";
+		else if (h.byMouse && !(QGuiApplication::mouseButtons() & Qt::LeftButton))
+			why = "O botão do mouse já estava solto: movimento parado por segurança.";
+	}
+	if (!why.isEmpty()) {
+		dropHolds(why.trimmed());
+		return;
+	}
+	for (auto &h : holds_)
+		sendHold(h); // confirmação: sem ela por 0,6 s, o motor solta sozinho
+}
+
+void PtzDock::dropHolds(const QString &why)
+{
+	auto holds = holds_;
+	holds_.clear();
+	holdTimer_.stop();
+	for (auto &h : holds)
+		if (h.button)
+			h.button->setDown(false); // o "soltar" que nunca chegou não vai mais fazer diferença
+	releaseAll();
+	if (!why.isEmpty()) {
+		msg_->setText(why);
+		msgClear_.start();
+	}
+}
+
+// ---------------------------------------------------------------- Home (segurar)
+
+void PtzDock::homePressed()
+{
+	homeFired_ = false;
+	homeClock_.start();
+	homeTimer_.start();
+	homeTick();
+}
+
+void PtzDock::homeReleased()
+{
+	homeTimer_.stop();
+	if (!homeFired_) {
+		msg_->setText("Segure o botão Home por meio segundo para ir à posição inicial.");
+		msgClear_.start();
+	}
+}
+
+void PtzDock::homeTick()
+{
+	if (!arrows_[4]->isDown() || QGuiApplication::applicationState() != Qt::ApplicationActive) {
+		homeTimer_.stop();
+		return;
+	}
+	int need = std::max(400, PluginState::get().settings().holdMs);
+	qint64 ms = homeClock_.elapsed();
+	if (ms >= need) {
+		homeTimer_.stop();
+		homeFired_ = true;
+		goHome();
+		return;
+	}
+	msg_->setText(QString("Segure: Home %1%").arg((int)(ms * 100 / need)));
+	msgClear_.start();
+}
+
+void PtzDock::goHome()
+{
+	auto &e = PluginState::get().engine();
+	Engine::Ask ask = Engine::Ask::Normal;
+	if (e.needsLiveConfirm()) {
+		arrows_[4]->setDown(false);
+		if (!askLiveConfirm(this, "Ir para a posição inicial (Home)"))
+			return;
+		ask = Engine::Ask::Confirmado;
+	}
+	e.uiHome(ask);
 }
 
 void PtzDock::applySpeed()
@@ -586,8 +794,23 @@ void PtzDock::refresh()
 				.arg((int)(st.holdProgress * 100));
 	if (st.live && s.liveLimitSpeed)
 		line += QString("\nNo ar: velocidade limitada a %1%").arg(s.liveSpeedPercent);
+	if (st.live && s.liveGuard == LiveGuard::Confirmar)
+		line += "\nNo ar: presets e Home pedem confirmação";
+	else if (st.live && s.liveGuard == LiveGuard::Bloquear)
+		line += "\nNo ar: presets e Home bloqueados";
 	if (line != status_->text())
 		status_->setText(line);
+	QString w = PluginState::get().sourceWarning();
+	if (w != warn_->text()) {
+		warn_->setText(w);
+		warn_->setVisible(!w.isEmpty());
+	}
+	// foco automático: o estado vem do motor (o controle e os atalhos também mudam)
+	bool af = e.autoFocusOn();
+	if (afBtn_->isChecked() != af) {
+		QSignalBlocker b(afBtn_);
+		afBtn_->setChecked(af);
+	}
 
 	QString z = "Z —";
 	if (st.zoomFraction >= 0) {
@@ -706,7 +929,15 @@ void PtzPresetsDock::rebuild()
 
 void PtzPresetsDock::recall(int slot)
 {
-	PluginState::get().engine().uiRecallPreset(slot);
+	auto &e = PluginState::get().engine();
+	Engine::Ask ask = Engine::Ask::Normal;
+	if (e.needsLiveConfirm()) {
+		if (!askLiveConfirm(this, QString("Ir para o preset %1").arg(slot)))
+			return;
+		ask = Engine::Ask::Confirmado;
+	}
+	if (!e.uiRecallPreset(slot, ask))
+		return;
 	lastRecalled_ = slot;
 	sig_.clear();
 	rebuild();

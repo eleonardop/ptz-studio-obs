@@ -17,6 +17,11 @@ const char *obs_source_get_name(const obs_source_t *s) { return s->name.c_str();
 uint32_t obs_source_get_output_flags(const obs_source_t *) { return OBS_SOURCE_VIDEO; }
 void obs_enum_sources(bool (*cb)(void *, obs_source_t *), void *p) { for (auto &s : srcs) cb(p, &s); }
 void bfree(void *p) { free(p); }
+static int g_sh = 0;
+signal_handler_t *obs_get_signal_handler(void) { return (signal_handler_t *)&g_sh; }
+void signal_handler_connect(signal_handler_t *, const char *, signal_callback_t, void *) {}
+void signal_handler_disconnect(signal_handler_t *, const char *, signal_callback_t, void *) {}
+bool calldata_get_string(const calldata_t *, const char *, const char **) { return false; }
 char **obs_frontend_get_scene_names(void) {
   const char *n[] = {"Culto - Púlpito", "Louvor", "Avisos"};
   size_t total = 4 * sizeof(char *); for (auto s : n) total += strlen(s) + 1;

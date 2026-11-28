@@ -23,7 +23,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "plugin/plugin-state.hpp"
 #include "plugin/ptz-dock.hpp"
 
+#include <QApplication>
 #include <QMainWindow>
+#include <QTimer>
 
 #include <string>
 #include <vector>
@@ -62,7 +64,6 @@ std::vector<Hotkey> &hotkeys()
 }
 
 bool g_loaded = false;
-bool g_afOn = true;
 
 void hotkeyCb(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 {
@@ -97,8 +98,7 @@ void hotkeyCb(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 		e.focusOnePush();
 		break;
 	case kAutoFocus:
-		g_afOn = !g_afOn;
-		e.autoFocus(g_afOn);
+		e.autoFocus(!e.autoFocusOn()); // o mesmo estado do botão AF do painel e do controle
 		break;
 	case kVelPtMais:
 		e.adjustSpeed(false, 10);
@@ -190,6 +190,40 @@ void saveHotkeys()
 	obs_data_release(d);
 }
 
+// Atalho mudado em Configurações › Atalhos do OBS: grava logo (antes só ao fechar o OBS;
+// se o OBS travasse, a mudança se perdia). O sinal chega com a trava dos atalhos do OBS segurada:
+// aqui só se agenda a gravação na thread da tela, 1 s depois (junta várias mudanças seguidas).
+bool isOurHotkey(obs_hotkey_id id)
+{
+	for (auto &h : hotkeys())
+		if (h.hid == id)
+			return true;
+	return false;
+}
+
+void hotkeyBindingsChanged(void *, calldata_t *cd)
+{
+	auto *key = static_cast<obs_hotkey_t *>(calldata_ptr(cd, "key"));
+	if (!key || !isOurHotkey(obs_hotkey_get_id(key)) || !qApp)
+		return;
+	QMetaObject::invokeMethod(
+		qApp,
+		[] {
+			static QTimer *t = nullptr;
+			if (!t) {
+				t = new QTimer(qApp);
+				t->setSingleShot(true);
+				t->setInterval(1000);
+				QObject::connect(t, &QTimer::timeout, [] {
+					if (g_loaded)
+						saveHotkeys();
+				});
+			}
+			t->start();
+		},
+		Qt::QueuedConnection);
+}
+
 void unregisterHotkeys()
 {
 	for (auto &h : hotkeys()) {
@@ -260,6 +294,10 @@ bool obs_module_load(void)
 	PluginState::get().load(QString::fromUtf8(cfg ? cfg : ""));
 	bfree(cfg);
 	registerHotkeys();
+	signal_handler_connect(obs_get_signal_handler(), "hotkey_bindings_changed", hotkeyBindingsChanged, nullptr);
+	PluginState::get().setPreviewSceneProvider([] {
+		return obs_frontend_preview_program_mode_active() ? currentSceneName(true) : QString();
+	});
 	obs_frontend_add_event_callback(frontendEvent, nullptr);
 	obs_frontend_add_tools_menu_item(
 		"PTZ Studio – Configurações", [](void *) { openSettingsDialog(nullptr); }, nullptr);
@@ -269,6 +307,7 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	signal_handler_disconnect(obs_get_signal_handler(), "hotkey_bindings_changed", hotkeyBindingsChanged, nullptr);
 	obs_frontend_remove_event_callback(frontendEvent, nullptr);
 	g_loaded = false;
 	PluginState::get().shutdown();
