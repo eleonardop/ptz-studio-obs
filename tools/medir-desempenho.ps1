@@ -15,7 +15,8 @@ Opções: -Segundos 60 (padrão)  -Arquivo caminho\do\arquivo.csv
 param(
     [Parameter(Mandatory = $true)][string]$Cenario,
     [int]$Segundos = 60,
-    [string]$Arquivo = (Join-Path $PSScriptRoot 'medicoes-ptz.csv')
+    [string]$Arquivo = (Join-Path $PSScriptRoot 'medicoes-ptz.csv'),
+    [string]$Processo = 'obs64'
 )
 
 $ErrorActionPreference = 'Stop'

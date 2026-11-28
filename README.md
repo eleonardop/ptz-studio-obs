@@ -17,5 +17,6 @@ Requisitos: Windows 10/11 64 bits e OBS Studio 32 ou mais novo.
 
 * [Manual](docs/MANUAL.md)
 * [Relatório de implementação e testes](RELATORIO.md)
+* [Auditoria de desempenho](docs/AUDITORIA-DESEMPENHO.md)
 
 Licença: GPL-2.0 ou posterior (a mesma do OBS Studio).

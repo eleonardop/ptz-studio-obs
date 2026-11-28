@@ -1,4 +1,4 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.0.0)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.0.1)
 
 ## 1. O que foi feito
 
@@ -26,10 +26,13 @@ reenvio de presets, "segurar para confirmar" no Home e no Gravar preset.
 
 ### Como o plug-in roda
 
-* O ciclo de controle roda numa **thread própria** (a cada ~10 ms), separada da tela do OBS. Se a tela do OBS travar,
+* O ciclo de controle roda numa **thread própria**, separada da tela do OBS: a cada 10 ms quando algo se move, mais
+  espaçado em repouso, e acorda na hora com qualquer comando (ver `docs/AUDITORIA-DESEMPENHO.md`). Se a tela do OBS travar,
   a câmera continua obedecendo ao controle e para quando ele é solto.
 * Um **guardião** (outra thread) manda parar a câmera se o ciclo de controle travar com ela em movimento.
-* Uma thread de trabalho lê a posição do zoom (para a redução de velocidade) e o brilho, sem travar nada.
+* Uma thread de trabalho lê a posição do zoom (para a redução de velocidade) e o brilho, só quando faz diferença.
+* Consumo medido (v1.0.1): ~0,12% de um núcleo em repouso com o painel fechado e ≤ 0,5% movendo a câmera com o painel
+  aberto. Detalhes, medições antes/depois e roteiro de medição no PC: `docs/AUDITORIA-DESEMPENHO.md`.
 * Cada câmera tem a sua conexão; o painel e o controle comandam a câmera escolhida na lista.
 
 ### Instalação e compatibilidade
