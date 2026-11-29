@@ -1,4 +1,54 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.2)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.3)
+
+## Versão 1.2.3: joystick ativo/desativado (usar o mesmo GameSir no PTZ Studio Windows)
+
+**O que mudou.** Um ícone de controle no topo do painel, entre o **IA** e o ⚙ (30 × 30, o mesmo tamanho do IA). Azul
+= **Joystick ativo**; cinza e riscado = **Joystick desativado**. Um clique alterna, e a preferência é gravada na hora
+(`joystickEnabled`, que já existia na caixa "Usar controle físico" das Configurações; instalação nova e arquivo
+antigo = ativo).
+
+**Como o GameSir é liberado.** O plug-in lê o controle pelo DirectInput 8 no modo *não exclusivo* e *em segundo plano*
+(`DISCL_BACKGROUND | DISCL_NONEXCLUSIVE`), o mesmo modo do PTZ Studio Windows (`DirectInputPad.cs`: `Background |
+NonExclusive`). Nenhum dos dois pega o controle com exclusividade. Ao desativar:
+1. no mesmo ciclo de controle, eixos, gatilhos e botões do GameSir são zerados e o controlador manda o STOP do
+   movimento dele, como ao soltar o analógico (setas, atalhos, presets, cenas e IA não mudam; não é o Parar geral);
+2. logo depois desse ciclo, `Joystick::suspend()` faz `Unacquire` e `Release` do dispositivo e `Release` do
+   DirectInput: o plug-in fica sem nenhum vínculo com o controle e para de ler (zero leituras). A thread de busca
+   continua dormindo, sem enumerar nada; soltar não espera nada (o ciclo de controle não para).
+
+Ao reativar, a leitura abre tudo do zero (DirectInput, busca e dispositivo). Valores antigos não são reaproveitados.
+Se o analógico estiver inclinado, ele só move depois de passar pelo centro. Um botão que já estava apertado só vale
+depois de solto e apertado de novo. Se o controle não aparecer em 4 s, o painel avisa e a busca continua (a
+preferência não muda sozinha). A mesma proteção do analógico vale quando o GameSir reconecta sozinho.
+
+**Usar no PTZ Studio Windows.** Com o OBS aberto, clique no ícone (Joystick desativado) e use o GameSir no PTZ Studio
+Windows. Para voltar, solte (ou feche) o PTZ Studio Windows e clique de novo no ícone. Como os dois usam o modo não
+exclusivo, o Windows deixa os dois abrirem o controle ao mesmo tempo; a alternância serve para **só um** programa
+mandar comandos à câmera por vez.
+
+| Teste (`tests/ia-safety-test.cpp`, ASan/UBSan e TSan) | Confere |
+|---|---|
+| `j1-desativar-em-movimento` | STOP do movimento do GameSir em menos de 100 ms; controle solto; zero leituras e zero comandos depois, com o analógico ainda inclinado; sem "parada de segurança" |
+| `j2-desativado-sem-mexer-no-resto` | IA continua ligada (nenhum STOP para a câmera rastreando); setas do painel, atalho de teclado, preset e Parar funcionam |
+| `j3-reativar-inclinado` | Analógico inclinado e X apertado ao reativar: nada se move e nada dispara; depois do centro, move; botão solto e apertado de novo funciona |
+| `j4-reativar-centro` | Reativa e conecta; nenhum movimento sozinho; o analógico move e para |
+| `j5-reativar-sem-controle` | GameSir indisponível: avisa, a preferência continua "ativo"; quando ele aparece, volta a funcionar |
+| `j6-desconectar-reconectar` | Queda do controle no movimento = STOP (como na 1.2.2); volta inclinado: só move depois do centro |
+| `j7-alternar-varias-vezes` | 20 alternâncias com o analógico mexendo: 20 solturas, nenhum movimento com o joystick desativado |
+| `core-tests` `controle_fisico_soltar_e_reabrir` | No Windows (Actions), com o leitor DirectInput de verdade: soltar e reabrir 5 vezes sem travar (menos de 250 ms) |
+| `plugin-tests` [D] e [Q] | Ícone sem texto, 30 × 30; um clique alterna e grava na hora (o arquivo relido tem o mesmo estado); instalação nova e arquivo antigo = ativo |
+
+**Depende do GameSir e do Windows reais** (não dá para simular aqui):
+* o PTZ Studio Windows lendo o GameSir com o plug-in desativado (e também ativo, já que os dois são não exclusivos);
+* a alternância entre os programas, fechar e abrir o PTZ Studio Windows, reativar e desativar sem reiniciar o OBS;
+* o controle pelo Bluetooth e pelo cabo;
+* o tempo real que o Windows leva para devolver o controle depois do `Release`.
+
+**Limitações:**
+* Com o joystick ativo nos dois programas, os dois mandam comandos para a câmera ao mesmo tempo: use um de cada vez.
+* Mesmo com o joystick desativado, o plug-in continua conectado à câmera. Se essa conexão cair e voltar enquanto o PTZ
+  Studio Windows estiver movendo a câmera, o plug-in manda o STOP de reconexão da 1.2.2, e a câmera para. É só mover
+  de novo.
 
 ## Versão 1.2.2: correções da auditoria técnica e de segurança da 1.2.1
 
@@ -169,7 +219,7 @@ reenvio de presets, "segurar para confirmar" no Home e no Gravar preset.
 
 ## 2. Testes automáticos (rodam a cada envio ao GitHub)
 
-**Lógica (Linux e Windows), 25 testes, 143 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets, funções de velocidade, zoom em qualquer %, combinações em qualquer ordem, vigia e confirmação da gravação):
+**Lógica (Linux e Windows), 26 testes, 150 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets, funções de velocidade, zoom em qualquer %, combinações em qualquer ordem, vigia, confirmação da gravação e soltar/reabrir o controle):
 
 * bytes VISCA de pan/tilt/zoom/preset/Home, cabeçalho do VISCA over IP e leitura das respostas;
 * analógico para a direita move só o Pan; ao soltar, a parada sai no mesmo ciclo e é reforçada e depois termina;
@@ -199,8 +249,8 @@ chamado por duas threads (`tests/engine-safety-test.cpp`).
 **Recursos, rastreamento por IA e velocidade do preset (câmeras simuladas de vários tipos), 11 cenários:**
 `tests/features-test.cpp`, com AddressSanitizer e ThreadSanitizer.
 
-**Segurança da IA, das paradas e do teste de recursos (cenários das auditorias da 1.2.0 e da 1.2.1), 97
-verificações:** GameSir caindo e Parar com
+**Segurança da IA, das paradas, do teste de recursos e do joystick ativo/desativado (cenários das auditorias da
+1.2.0 e da 1.2.1 e da versão 1.2.3), 143 verificações:** GameSir caindo e Parar com
 a IA ligada, rede caindo com a IA (inclusive comando perdido), fechar e abrir o OBS com a câmera rastreando, Home e
 preset com a IA, IA agendada pela cena contra o operador e contra o "no ar", troca de câmera, IA mudada pelo controle
 remoto, velocidade do preset no teste, teste de recursos com câmera desligada, lenta, ocupada, com suporte parcial e
@@ -208,12 +258,14 @@ página web enganosa, teste interrompido (Parar, no ar, GameSir), IA pela págin
 da 1.2.1: IA agendada contra troca de câmera e foco, mensagens do Parar (rede caída, página travada, outra câmera
 rastreando), limite de velocidade sem saber do no ar, pergunta do teste com a câmera entrando no ar, página web fora
 do ar e de volta, velocidade original do preset, teste pela página cancelado e "Aplicar configurações" com o analógico
-inclinado (`tests/ia-safety-test.cpp`, com AddressSanitizer e ThreadSanitizer).
+inclinado; da 1.2.3: joystick desativado no meio do movimento, com a IA ligada, com setas e atalhos, reativado
+inclinado ou no centro, sem controle, controle que cai e volta e 20 alternâncias (`tests/ia-safety-test.cpp`, com
+AddressSanitizer e ThreadSanitizer).
 
-**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 16 grupos, 46 verificações:** proteção de cena na Prévia (com e
+**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 17 grupos, 57 verificações:** proteção de cena na Prévia (com e
 sem fonte, fonte renomeada), preset esperando a câmera sair do ar, Home só segurando, seta segurada com perda de foco,
 janela por cima e tela travada, confirmação no ar, foco automático, arquivo de configurações, "no ar" e "sem saber"
-passados ao motor e "desligar IA" da cena com a câmera no ar (`tests/plugin-tests`).
+passados ao motor, "desligar IA" da cena com a câmera no ar e o botão do joystick (`tests/plugin-tests`).
 
 **Compilação:** o plug-in inteiro também compila sem erros e sem avisos no Linux (OBS 30 / Qt 6.4), além do Windows
 pelo GitHub Actions.

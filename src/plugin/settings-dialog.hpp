@@ -104,6 +104,7 @@ private:
 
 	// controle
 	QCheckBox *joyEnabled_ = nullptr;
+	bool joyLoaded_ = true; // valor ao abrir: sem mexer na caixa, vale o do botão do painel (pode ter mudado)
 	QComboBox *joyDevice_ = nullptr;
 	QLabel *joyStatus_ = nullptr;
 	QLabel *joyPressed_ = nullptr;

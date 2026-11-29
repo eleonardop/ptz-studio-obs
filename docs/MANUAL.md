@@ -12,7 +12,7 @@ LJ510-30X-N).
 ## 1. Instalação
 
 1. Feche o OBS Studio.
-2. Execute `PTZ-Studio-OBS-Instalador-1.2.2.exe` e siga o assistente (ele pede permissão de administrador).
+2. Execute `PTZ-Studio-OBS-Instalador-1.2.3.exe` e siga o assistente (ele pede permissão de administrador).
 3. Abra o OBS. Em **Docks** (menu superior) marque **PTZ Studio** e **PTZ Presets** e arraste os dois para onde
    quiser (ver a seção 3).
 
@@ -100,6 +100,7 @@ O **PTZ Studio** muda de formato sozinho conforme o lugar onde você encaixa o d
 | **AR** (vermelho) no botão | Essa câmera está no Programa do OBS (no ar) |
 | **IA** (ao lado do ⚙) | Rastreamento por IA da câmera controlada: um clique liga, outro desliga. **Roxo** = ligado. Apagado com borda tracejada = recursos ainda não testados (clique para abrir as Configurações). Some se a câmera não tiver rastreamento |
 | **IA** (roxo) no botão de outra câmera | Essa câmera está rastreando, mesmo sem ser a controlada agora |
+| Ícone do controle (entre o **IA** e o ⚙) | **Joystick ativo** (azul): o plug-in usa o GameSir. **Joystick desativado** (cinza, riscado): o plug-in não lê o GameSir e o deixa livre para outro programa, como o PTZ Studio Windows. Um clique alterna (seção 4) |
 | ⚙ | Configurações |
 | 8 setas | Segure para mover; solte para parar. As diagonais movem os dois eixos |
 | Casinha (centro) | Posição inicial (Home): **segure meio segundo** (um clique rápido não faz nada) |
@@ -156,6 +157,25 @@ O controle funciona por USB ou Bluetooth, no modo Windows (Xbox). O plug-in proc
 | A | Focar agora (1 toque) |
 | Direcional ↑ → ↓ ← | Presets 1, 2, 3, 4 |
 | Menu | Próxima câmera |
+
+### Usar o mesmo GameSir no PTZ Studio Windows (joystick ativo/desativado)
+
+O ícone do controle no topo do painel, entre o **IA** e o ⚙, escolhe se o plug-in usa o GameSir:
+
+* **Joystick desativado** (ícone cinza, riscado): o plug-in para de ler o controle e o solta de verdade (fecha o
+  dispositivo no Windows). Abra o PTZ Studio Windows e use o GameSir nele, sem desconectar o controle e sem fechar o
+  OBS. Se o GameSir estava movendo a câmera, o movimento para na hora (como ao soltar o analógico). A IA, as setas
+  do painel, os atalhos de teclado, os presets e as cenas continuam funcionando normalmente.
+* **Joystick ativo** (ícone azul): o plug-in abre o controle de novo, do zero. Se o analógico estiver inclinado, ele
+  **não** move a câmera até você soltá-lo no centro; um botão que já estava apertado só vale depois de solto e
+  apertado de novo. Se o GameSir não for encontrado, o painel avisa e o plug-in continua procurando.
+
+A escolha fica gravada na hora: com o joystick desativado, ele continua desativado ao abrir o OBS de novo. Em
+instalações novas, ele começa ativo. A caixa **Usar controle físico (joystick)**, em Configurações › Controle e
+mapeamento, é a mesma escolha.
+
+Use **um programa de cada vez** com o controle: com o joystick ativo nos dois, os dois mandam comandos para a câmera.
+Antes de reativar no plug-in, solte o controle no PTZ Studio Windows (ou feche-o).
 
 ### Velocidade pelo controle
 
@@ -360,6 +380,8 @@ O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 | Câmera não se move, mas a bolinha está verde | Confira a porta/protocolo e o **Endereço VISCA** (normalmente 1) |
 | "Solte o analógico para mover de novo" | Depois de um preset ou de uma parada de segurança, volte o analógico ao centro |
 | Controle não encontrado | Ligue o GameSir no modo Windows; veja se ele aparece em **Controle e mapeamento** |
+| "Joystick desativado" na linha de estado | O ícone do controle no topo do painel está desativado: clique nele para o plug-in voltar a usar o GameSir |
+| "Joystick ativado, mas o GameSir não foi encontrado" | Confira se o controle está ligado e conectado. O plug-in continua procurando; também dá para desativar e ativar de novo |
 | Câmera sobe ou desce sozinha ao mover na horizontal | Aumente a **Tolerância contra diagonal** ou a **Zona morta** do Tilt |
 | Movimento rápido demais com zoom fechado | Ligue **Pan/Tilt mais lento conforme o zoom fecha** e diminua a **Velocidade no zoom máximo** |
 | Brilho não muda | A câmera pode não aceitar o ajuste de brilho por VISCA (aviso aparece no painel); use Exp + / − |

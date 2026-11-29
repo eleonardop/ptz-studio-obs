@@ -85,6 +85,43 @@ QIcon homeIcon(const QColor &color)
 	return QIcon(pm);
 }
 
+// Controle (joystick) desenhado: corpo com as duas pegadas, direcional à esquerda e dois botões à direita.
+// Desativado: cinza e cortado por uma faixa.
+QIcon gamepadIcon(const QColor &color, bool slashed)
+{
+	const int S = 64;
+	QPixmap pm(S, S);
+	pm.fill(Qt::transparent);
+	QPainter p(&pm);
+	p.setRenderHint(QPainter::Antialiasing);
+	QPainterPath body;
+	body.moveTo(14, 20);
+	body.cubicTo(20, 16, 44, 16, 50, 20);
+	body.cubicTo(58, 25, 62, 44, 58, 50);
+	body.cubicTo(54, 56, 47, 52, 42, 44);
+	body.lineTo(22, 44);
+	body.cubicTo(17, 52, 10, 56, 6, 50);
+	body.cubicTo(2, 44, 6, 25, 14, 20);
+	body.closeSubpath();
+	p.setPen(Qt::NoPen);
+	p.setBrush(color);
+	p.drawPath(body);
+	p.setCompositionMode(QPainter::CompositionMode_Clear);
+	p.drawRect(15, 28, 12, 4); // direcional
+	p.drawRect(19, 24, 4, 12);
+	p.drawEllipse(QPointF(42, 27), 3, 3); // botões
+	p.drawEllipse(QPointF(48, 33), 3, 3);
+	if (slashed) {
+		p.setCompositionMode(QPainter::CompositionMode_Clear);
+		p.setPen(QPen(Qt::black, 11, Qt::SolidLine, Qt::RoundCap));
+		p.drawLine(QPointF(10, 10), QPointF(54, 54));
+		p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+		p.setPen(QPen(color, 5, Qt::SolidLine, Qt::RoundCap));
+		p.drawLine(QPointF(10, 10), QPointF(54, 54));
+	}
+	return QIcon(pm);
+}
+
 QToolButton *mkButton(const QString &text, const QString &tip, QWidget *parent, int minH = 24)
 {
 	auto *b = new QToolButton(parent);
@@ -162,6 +199,13 @@ PtzDock::PtzDock(QWidget *parent) : QWidget(parent)
 			      "QToolButton:checked{background:#7e57c2;color:white;border:1px solid #b39ddb;border-radius:3px;}");
 	aiBtn_->hide();
 	connect(aiBtn_, &QToolButton::clicked, this, &PtzDock::onAiClicked);
+	// joystick ativo/desativado: só um ícone, ao lado do IA (o estado vem das configurações, em refresh)
+	joyBtn_ = new QToolButton(this);
+	joyBtn_->setFixedSize(30, 30);
+	joyBtn_->setIconSize(QSize(22, 22));
+	joyBtn_->setFocusPolicy(Qt::NoFocus);
+	joyBtn_->setAutoRaise(false);
+	connect(joyBtn_, &QToolButton::clicked, this, &PtzDock::onJoyClicked);
 
 	// setas (Home no centro)
 	arrowsBox_ = new QWidget(this);
@@ -395,8 +439,10 @@ void PtzDock::buildIcons()
 
 void PtzDock::changeEvent(QEvent *e)
 {
-	if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange)
+	if (e->type() == QEvent::PaletteChange || e->type() == QEvent::StyleChange) {
 		buildIcons();
+		joyShown_ = -1; // redesenha o ícone do joystick com as cores novas
+	}
 	QWidget::changeEvent(e);
 }
 
@@ -478,6 +524,7 @@ void PtzDock::applyLayout(bool horizontal)
 	camRow->setSpacing(3);
 	camRow->addWidget(camBox_, 1);
 	camRow->addWidget(aiBtn_, 0, Qt::AlignTop);
+	camRow->addWidget(joyBtn_, 0, Qt::AlignTop);
 	camRow->addWidget(gear_, 0, Qt::AlignTop);
 	root->addLayout(camRow);
 
@@ -835,6 +882,37 @@ void PtzDock::rebuild()
 		refresh();
 }
 
+// Um clique alterna. A preferência é gravada na hora; o motor solta (ou volta a abrir) o GameSir no próximo ciclo.
+void PtzDock::onJoyClicked()
+{
+	auto &ps = PluginState::get();
+	Settings s = ps.settings();
+	s.joystickEnabled = !s.joystickEnabled;
+	ps.apply(s);
+	ps.saveNow();
+	updateJoyButton(s.joystickEnabled, false);
+}
+
+void PtzDock::updateJoyButton(bool enabled, bool connected)
+{
+	int state = !enabled ? 0 : connected ? 1 : 2;
+	if (state == joyShown_)
+		return;
+	joyShown_ = state;
+	QColor blue(0x4a, 0xa3, 0xff), gray = palette().color(QPalette::Disabled, QPalette::ButtonText);
+	joyBtn_->setIcon(gamepadIcon(enabled ? blue : gray, !enabled));
+	joyBtn_->setAccessibleName(enabled ? "Joystick ativo" : "Joystick desativado");
+	joyBtn_->setToolTip(
+		state == 0 ? "Joystick desativado: o plug-in não usa o GameSir (livre para o PTZ Studio Windows). "
+			     "Clique para ativar."
+		: state == 1 ? "Joystick ativo: o plug-in está usando o GameSir. Clique para desativar e deixar o "
+			       "controle para outro programa."
+			     : "Joystick ativo, mas o GameSir não foi encontrado (confira se está ligado). Clique para "
+			       "desativar.");
+	joyBtn_->setStyleSheet(enabled ? "QToolButton{border:1px solid #2f6fde;border-radius:3px;}"
+				       : "QToolButton{border:1px dashed palette(mid);border-radius:3px;}");
+}
+
 void PtzDock::refresh()
 {
 	if (window() && window()->isMinimized())
@@ -900,7 +978,7 @@ void PtzDock::refresh()
 		line += QString(" (%1 ms)").arg((int)std::lround(st.rttMs));
 	line += " · ";
 	line += st.joystickConnected ? qs(st.joystickName).left(24)
-				     : (s.joystickEnabled ? "Controle não encontrado" : "Controle desligado");
+				     : (s.joystickEnabled ? "Controle não encontrado" : "Joystick desativado");
 	if (!st.traveling.empty())
 		line += QString("\nIndo para %1...").arg(qs(st.traveling));
 	else if (st.waitingNeutral && st.link == LinkState::Conectado)
@@ -930,6 +1008,7 @@ void PtzDock::refresh()
 		warn_->setText(w);
 		warn_->setVisible(!w.isEmpty());
 	}
+	updateJoyButton(s.joystickEnabled, st.joystickConnected);
 	// botão IA e barra Preset: aparecem conforme o que a câmera ativa aceita (teste de recursos)
 	bool showAi = st.trackingAvailable || !st.featuresTested;
 	if (aiBtn_->isVisible() != showAi)

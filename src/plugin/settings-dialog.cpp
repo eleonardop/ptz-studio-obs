@@ -1235,6 +1235,7 @@ void SettingsDialog::loadAll()
 	loadCamera(active);
 
 	joyEnabled_->setChecked(s_.joystickEnabled);
+	joyLoaded_ = s_.joystickEnabled;
 	joyDevice_->clear();
 	joyDevice_->addItem("");
 	for (auto &n : PluginState::get().engine().joystickDevices())
@@ -1272,7 +1273,12 @@ void SettingsDialog::loadAll()
 void SettingsDialog::storeAll()
 {
 	storeCamera(camIdx_);
-	s_.joystickEnabled = joyEnabled_->isChecked();
+	// a caixa só vale se foi mexida aqui; senão, fica o estado atual do botão de joystick do painel
+	s_.joystickEnabled = joyEnabled_->isChecked() != joyLoaded_ ? joyEnabled_->isChecked()
+								    : PluginState::get().settings().joystickEnabled;
+	joyLoaded_ = s_.joystickEnabled;
+	if (joyEnabled_->isChecked() != s_.joystickEnabled)
+		joyEnabled_->setChecked(s_.joystickEnabled);
 	s_.joystickName = ss(joyDevice_->currentText().trimmed());
 	s_.axisMap.panAxis = panAxis_->currentData().toInt();
 	s_.axisMap.tiltAxis = tiltAxis_->currentData().toInt();

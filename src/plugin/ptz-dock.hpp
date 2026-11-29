@@ -107,7 +107,12 @@ private:
 	QLabel *ptLbl_ = nullptr, *zoomLbl_ = nullptr, *presetLbl_ = nullptr, *presetName_ = nullptr;
 	QCheckBox *presetFollow_ = nullptr;
 	QToolButton *aiBtn_ = nullptr; // rastreamento por IA da câmera ativa
+	// Joystick ativo/desativado: desativado, o plug-in solta o GameSir para outro programa (PTZ Studio Windows)
+	QToolButton *joyBtn_ = nullptr;
+	int joyShown_ = -1; // estado desenhado no botão: 0 desativado, 1 ativo, 2 ativo sem controle encontrado
+	void updateJoyButton(bool enabled, bool connected);
 	void onAiClicked();
+	void onJoyClicked();
 	void syncPresetSpeedUi(const Settings &s);
 	QLabel *status_ = nullptr;
 	QLabel *msg_ = nullptr;

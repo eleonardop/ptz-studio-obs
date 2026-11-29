@@ -197,6 +197,14 @@ private:
 	std::atomic<int> uiDx_{0}, uiDy_{0}, uiZoom_{0}, uiFocus_{0};
 	std::atomic<double> uiStamp_{0}; // última confirmação do painel de que o botão continua apertado
 	double joyFailSince_ = 0;      // leituras falhas seguidas do controle (só na thread do ciclo)
+	// "Joystick ativo/desativado" (só na thread do ciclo): -1 = ainda não lido; ao desativar, o controle é solto
+	int joyWasEnabled_ = -1;
+	double joySearchSince_ = 0;    // reativado e ainda sem controle: avisa se não aparecer
+	bool joyNotFoundWarned_ = false;
+	// Ao conectar (ou reativar): o analógico precisa passar pelo centro antes de mover, e um botão que já estava
+	// apertado só vale depois de solto e apertado de novo (nada de valor antigo virando movimento)
+	std::atomic<bool> joyNeedCenter_{false};
+	std::set<int> joyHeldAtConnect_;
 
 	// confirmação pelo controle/atalho com a câmera no ar
 	std::mutex confirmMu_;

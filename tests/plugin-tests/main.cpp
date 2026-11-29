@@ -244,6 +244,15 @@ static void testPersistence()
 	w.clear();
 	r = loadSettingsFile(p, &w);
 	check(w.isEmpty(), "primeira instalação (nenhum arquivo): padrões, sem aviso");
+	check(r.joystickEnabled, "primeira instalação: joystick ativo");
+	{
+		QFile f(p); // arquivo de uma versão antiga, sem a preferência do joystick
+		f.open(QIODevice::WriteOnly);
+		f.write("{\"cameras\": []}");
+	}
+	r = loadSettingsFile(p, &w);
+	check(r.joystickEnabled, "arquivo antigo (sem a preferência): joystick ativo, como antes");
+	QFile::remove(p);
 }
 
 static QToolButton *findTip(QWidget *root, const QString &startsWith)
@@ -515,6 +524,31 @@ static void testDock(Cam &cam)
 	wait(300);
 	check(cam.trackOffs == offs0 + 1 && !cam.tracking, "câmera no ar: o \"desligar\" da cena vai na hora");
 	liveWith("Câmera PTZ", false);
+
+	std::printf("\n[Q] Botão do joystick (ativo/desativado): um clique alterna e grava na hora\n");
+	QToolButton *joy = nullptr;
+	for (auto *b : dock->findChildren<QToolButton *>())
+		if (b->accessibleName().startsWith("Joystick"))
+			joy = b;
+	if (!joy) {
+		check(false, "botão do joystick encontrado");
+		return;
+	}
+	QString stateFile = QDir::tempPath() + "/ptz-plugin-tests/state.json";
+	check(joy->text().isEmpty() && !joy->icon().isNull(), "só um ícone, sem texto");
+	check(joy->width() <= 30 && joy->height() <= 30, "do tamanho do botão IA (não aumenta o painel)");
+	for (int k = 0; k < 2; k++) {
+		bool before = st.settings().joystickEnabled;
+		QTest::mouseClick(joy, Qt::LeftButton);
+		wait(700);
+		bool now = st.settings().joystickEnabled;
+		check(now == !before, now ? "um clique ativa o joystick" : "um clique desativa o joystick");
+		check(joy->accessibleName() == (now ? "Joystick ativo" : "Joystick desativado"), "o botão mostra o estado");
+		check(loadSettingsFile(stateFile).joystickEnabled == now,
+		      "gravado na hora: ao abrir o OBS de novo, o estado continua o mesmo");
+		if (!now)
+			check(joy->toolTip().contains("PTZ Studio Windows"), "desativado: a dica diz que o GameSir ficou livre");
+	}
 }
 
 int main(int argc, char **argv)

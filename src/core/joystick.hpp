@@ -22,6 +22,10 @@ public:
 	virtual std::string name() const = 0;
 	virtual std::vector<std::string> deviceNames() = 0;
 	virtual void shutdown() = 0;
+	// "Joystick desativado" no painel: solta o controle de verdade (fecha o dispositivo e o DirectInput), para
+	// outro programa usar o mesmo GameSir. Não espera nada (o ciclo de controle não para). O próximo poll()
+	// abre tudo de novo, do zero (nenhum valor antigo é reaproveitado).
+	virtual void suspend() { shutdown(); }
 };
 
 std::unique_ptr<Joystick> createJoystick();

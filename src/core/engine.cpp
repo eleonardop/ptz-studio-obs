@@ -940,7 +940,7 @@ EngineStatus Engine::status() const
 	st.owner = !own ? "" : (*own == Source::Fisico ? "controle" : "tela");
 	double now = monoNow();
 	st.traveling = ctl_->traveling(now);
-	st.waitingNeutral = ctl_->waitingNeutral();
+	st.waitingNeutral = ctl_->waitingNeutral() || joyNeedCenter_.load();
 	st.zoomFraction = ctl_->zoomFraction();
 	st.panTiltZoomFactor = ctl_->panTiltZoomFactor();
 	st.holdingAction = holdingAction_.load();
@@ -1049,7 +1049,17 @@ void Engine::loop()
 		}
 
 		bool joyActive = false;
-		bool ok = s->joystickEnabled && joy_->poll(snap_);
+		// Joystick desativado pelo painel: o plug-in não lê o GameSir e o solta (DirectInput fechado) depois do
+		// tick deste ciclo, que manda o STOP do movimento dele. IA, presets, setas e atalhos não mudam.
+		bool joyOn = s->joystickEnabled;
+		bool joyTurnedOff = !joyOn && joyWasEnabled_ == 1;
+		if (joyOn && joyWasEnabled_ == 0) {
+			joySearchSince_ = now;
+			joyNotFoundWarned_ = false;
+			post("Joystick ativado: o plug-in voltou a usar o GameSir.");
+		}
+		joyWasEnabled_ = joyOn ? 1 : 0;
+		bool ok = joyOn && joy_->poll(snap_);
 		// Soluço: uma ou poucas leituras falhas (Bluetooth/USB) com o controle ainda aberto não são desconexão.
 		// O ciclo só pula a leitura (vale a última, no máximo 150 ms): sem tranco na imagem, sem parada de
 		// segurança, sem esperar o analógico voltar ao centro e sem mensagens. Passou disso: desconectado.
@@ -1064,7 +1074,8 @@ void Engine::loop()
 		if (glitch) {
 			joyActive = true; // mantém a última leitura (o vigia de 600 ms continua valendo)
 		} else if (ok) {
-			if (!joyWasConnected_) {
+			bool fresh = !joyWasConnected_;
+			if (fresh) {
 				rest_.reset();
 				router_.reset();
 				std::string n = joy_->name();
@@ -1073,11 +1084,31 @@ void Engine::loop()
 					joyName_ = n;
 				}
 				joyConnected_ = true;
+				joySearchSince_ = 0;
 				post("Controle conectado: " + n);
 			}
 			rest_.offer(snap_.axes, now);
 			const auto &watch = (rest_.ready && viewWanted) ? watchedAll_ : watched_;
 			InterpretedInput in = interp::interpret(snap_, s->axisMap, rest_.rest, watch);
+			// recém-conectado (ou reativado): o que já estava inclinado ou apertado não vira comando
+			bool centered = std::fabs(in.x) <= s->motion.pan.deadzone && std::fabs(in.y) <= s->motion.tilt.deadzone &&
+					(s->axisMap.zoomAxis < 0 || std::fabs(in.z) <= s->motion.zoom.deadzone);
+			if (fresh) {
+				joyHeldAtConnect_ = in.pressed;
+				joyNeedCenter_ = !centered;
+				if (!centered)
+					post("O analógico do controle estava inclinado: solte-o no centro para mover.");
+			} else if (joyNeedCenter_ && centered && in.analog.empty()) {
+				joyNeedCenter_ = false;
+			}
+			for (auto it = joyHeldAtConnect_.begin(); it != joyHeldAtConnect_.end();)
+				it = in.pressed.count(*it) ? std::next(it) : joyHeldAtConnect_.erase(it);
+			for (int b : joyHeldAtConnect_)
+				in.pressed.erase(b);
+			if (joyNeedCenter_) {
+				in.x = in.y = in.z = 0;
+				in.analog.clear();
+			}
 			if (viewWanted) {
 				std::lock_guard<std::mutex> g(viewMu_);
 				view_.connected = true;
@@ -1108,10 +1139,27 @@ void Engine::loop()
 				    (s->axisMap.zoomAxis >= 0 && std::fabs(in.z) > s->motion.zoom.deadzone * 0.8);
 			if (rest_.warned) {
 				rest_.warned = false;
-				post("Um gatilho parecia apertado quando o controle conectou; o repouso anterior foi mantido.");
+				if (!joyNeedCenter_) // analógico inclinado ao conectar: o aviso de soltar no centro já saiu
+					post("Um gatilho parecia apertado quando o controle conectou; o repouso anterior foi mantido.");
 			}
 		} else {
-			if (joyWasConnected_) {
+			if (joyWasConnected_ && !joyOn) {
+				// desativado pelo operador: zera eixos, gatilhos e botões do GameSir. O controlador manda o STOP
+				// do movimento dele neste mesmo ciclo (como ao soltar o analógico), sem mexer nas setas, atalhos,
+				// presets ou IA.
+				ctl_->setAnalog(Source::Fisico, 0, 0, 0, now);
+				router_.reset();
+				joyConnected_ = false;
+				joyNeedCenter_ = false;
+				joyHeldAtConnect_.clear();
+				{
+					std::lock_guard<std::mutex> g(viewMu_);
+					joyName_.clear();
+					view_.connected = false;
+					view_.name.clear();
+					view_.pressed.clear();
+				}
+			} else if (joyWasConnected_) {
 				ctl_->setAnalog(Source::Fisico, 0, 0, 0, now);
 				router_.reset();
 				if (ctl_->moving())
@@ -1172,6 +1220,17 @@ void Engine::loop()
 		ctl_->setLiveFactor(live && s->liveLimitSpeed ? s->liveSpeedPercent / 100.0 : 1.0);
 
 		ctl_->tick(dt, now);
+		if (joyTurnedOff) {
+			// o STOP do movimento do GameSir já saiu no tick acima: agora o controle é solto de verdade
+			joy_->suspend();
+			post("Joystick desativado: o plug-in não usa mais o GameSir (livre para outro programa, como o PTZ "
+			     "Studio Windows).");
+		}
+		if (joyOn && joySearchSince_ > 0 && !joyConnected_ && !joyNotFoundWarned_ && now - joySearchSince_ > 4.0) {
+			joyNotFoundWarned_ = true;
+			post("Joystick ativado, mas o GameSir não foi encontrado. Confira se ele está ligado e conectado; o "
+			     "plug-in continua procurando (ou desative e ative de novo).");
+		}
 		std::string dropped = ctl_->takeTrackingDropped();
 		if (!dropped.empty()) {
 			// o operador assumiu (ou foi a um preset): o controlador já mandou o "desligar" por VISCA; pela página

@@ -155,6 +155,24 @@ public:
 		return true;
 	}
 
+	// Solta o GameSir: Unacquire + Release do dispositivo e Release do DirectInput desta thread. A thread de busca
+	// continua dormindo (ela só enumera quando o ciclo pede, e enumerar não prende o controle): nada é esperado
+	// aqui, para o STOP do movimento e o ciclo de controle nunca atrasarem.
+	void suspend() override
+	{
+		release();
+		if (di_) {
+			di_->Release();
+			di_ = nullptr;
+		}
+		initFailed_ = false; // ao reativar, tenta abrir o DirectInput de novo
+		failSince_ = 0;
+		wantSwitch_ = false;
+		lastScanRequest_ = -100; // ao reativar, procura o controle na hora
+		std::lock_guard<std::mutex> g(listMu_);
+		pendingPick_.reset(); // escolha antiga: o próximo poll() espera uma busca nova
+	}
+
 	void shutdown() override
 	{
 		{
@@ -364,6 +382,7 @@ public:
 	std::string name() const override { return {}; }
 	std::vector<std::string> deviceNames() override { return {}; }
 	void shutdown() override {}
+	void suspend() override {}
 };
 } // namespace
 std::unique_ptr<Joystick> createJoystick()

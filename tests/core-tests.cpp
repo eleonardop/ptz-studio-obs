@@ -2,10 +2,13 @@
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #include "../src/core/controller.hpp"
 #include "../src/core/input.hpp"
+#include "../src/core/joystick.hpp"
 #include "../src/core/motion.hpp"
 #include "../src/core/settings.hpp"
 #include "../src/core/visca.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -553,6 +556,31 @@ TEST(gravar_preset_so_confirma_com_resposta)
 		}
 		CHECK(recusou && !gravado); // recusa depois do ACK: vale a recusa
 	}
+}
+
+// "Joystick desativado" (v1.2.3): no Windows este é o leitor DirectInput de verdade (no servidor do GitHub não há
+// controle ligado). Soltar e reabrir várias vezes não pode travar, demorar nem falhar; depois de soltar, a leitura
+// volta a abrir tudo do zero.
+TEST(controle_fisico_soltar_e_reabrir)
+{
+	auto j = createJoystick();
+	j->setWindow(nullptr);
+	InputSnapshot s;
+	double worst = 0;
+	for (int round = 0; round < 5; round++) {
+		for (int i = 0; i < 20; i++)
+			j->poll(s);
+		auto t0 = std::chrono::steady_clock::now();
+		j->suspend();
+		double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		worst = std::max(worst, ms);
+		CHECK(!j->connected()); // solto: nenhum controle aberto pelo plug-in
+	}
+	j->suspend(); // soltar duas vezes seguidas não faz mal
+	CHECK(!j->connected());
+	CHECK(worst < 250); // soltar não espera a busca de controles (o ciclo de controle não para)
+	j->shutdown();
+	std::printf("  (soltar o controle levou no máximo %.1f ms)\n", worst);
 }
 
 int main()

@@ -37,6 +37,8 @@ struct JoyState {
 	std::atomic<double> x{0}, y{0};
 	std::atomic<int> button{-1}; // botão apertado (-1 = nenhum)
 	std::atomic<long long> polls{0};
+	std::atomic<int> suspends{0};    // "Joystick desativado": quantas vezes o plug-in soltou o controle
+	std::atomic<bool> held{false};   // o plug-in está com o controle aberto (leu desde a última soltura)
 };
 static JoyState g_js;
 namespace ptz {
@@ -49,6 +51,7 @@ public:
 		g_js.polls++;
 		if (!g_js.connected)
 			return false;
+		g_js.held = true;
 		s.buttons.assign(12, false);
 		int b = g_js.button.load();
 		if (b >= 0 && b < 12)
@@ -61,6 +64,11 @@ public:
 	std::string name() const override { return "GameSir simulado"; }
 	std::vector<std::string> deviceNames() override { return {}; }
 	void shutdown() override {}
+	void suspend() override
+	{
+		g_js.suspends++;
+		g_js.held = false;
+	}
 };
 std::unique_ptr<Joystick> createJoystick()
 {
@@ -1869,6 +1877,197 @@ int main(int argc, char **argv)
 		EXPECT(r.A.driving(), "depois de passar pelo centro, volta a mover");
 		g_js.x = 0;
 		sleepS(0.4);
+	}
+
+	// ======================================================== v1.2.3: joystick ativo/desativado (GameSir livre)
+	auto setJoy = [](Engine &e, bool on) {
+		Settings s = *e.settings();
+		s.joystickEnabled = on;
+		e.applySettings(s);
+	};
+	if (want("j1-desativar-em-movimento")) {
+		std::printf("\n[J1] Desativar o joystick com o analógico movendo a câmera\n");
+		Rig r(19900);
+		r.start();
+		g_js.x = 0.8;
+		sleepS(0.6);
+		EXPECT(r.A.driving(), "a câmera anda pelo analógico");
+		r.e.takeMessages();
+		int s0 = g_js.suspends;
+		double t = monoNow();
+		setJoy(r.e, false);
+		sleepS(0.4);
+		double ts = firstAfter(r.A, t, Cam::isPtStop);
+		INFO("STOP %.0f ms depois de desativar", ts > 0 ? (ts - t) * 1000 : -1.0);
+		EXPECT(ts > 0 && ts - t < 0.1, "o movimento do GameSir termina com STOP em menos de 100 ms");
+		EXPECT(!r.A.driving(), "a câmera parou");
+		EXPECT(g_js.suspends == s0 + 1 && !g_js.held, "o plug-in soltou o controle (DirectInput fechado)");
+		long long p0 = g_js.polls;
+		double t2 = monoNow();
+		sleepS(1.5); // o analógico continua inclinado no controle (o outro programa está usando)
+		EXPECT(g_js.polls == p0, "desativado: nenhuma leitura do controle");
+		EXPECT(countAfter(r.A, t2, Cam::isDrive) == 0, "nenhum comando de movimento residual");
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(hasMsg(m, "Joystick desativado"), "o painel avisa que o joystick foi desativado");
+		EXPECT(!hasMsg(m, "Parada de segurança") && !hasMsg(m, "Controle desconectado"),
+		       "desativar não é tratado como queda do controle");
+		EXPECT(!r.e.settings()->joystickEnabled, "a preferência ficou desativada");
+		g_js.x = 0;
+	}
+	if (want("j2-desativado-sem-mexer-no-resto")) {
+		std::printf("\n[J2] Joystick desativado: IA, setas do painel, atalhos e presets continuam iguais\n");
+		Rig r(19910);
+		r.start();
+		r.aiOn();
+		sleepS(2.0);
+		r.A.clear();
+		setJoy(r.e, false);
+		sleepS(1.0);
+		EXPECT(r.A.isTracking() && r.e.trackingOn(r.ca.id), "desativar o joystick não desliga a IA");
+		EXPECT(r.A.countWhileTracking(Cam::isAnyStop) == 0, "nenhum STOP para a câmera rastreando");
+		// setas do painel (mouse)
+		r.A.clear();
+		for (int i = 0; i < 6; i++) {
+			r.e.setUiArrow(1, 0);
+			sleepS(0.1);
+		}
+		EXPECT(r.A.driving(), "as setas do painel movem a câmera");
+		r.e.setUiArrow(0, 0);
+		sleepS(0.3);
+		EXPECT(!r.A.driving(), "ao soltar a seta, a câmera para");
+		// atalho do OBS (teclado)
+		r.e.setHotkeyHold(HotkeyHold::PanDireita, true);
+		sleepS(0.5);
+		EXPECT(r.A.driving(), "o atalho de teclado move a câmera");
+		r.e.setHotkeyHold(HotkeyHold::PanDireita, false);
+		sleepS(0.3);
+		EXPECT(!r.A.driving(), "ao soltar o atalho, a câmera para");
+		// preset
+		int rc = r.A.count(Cam::isRecall);
+		r.e.uiRecallPreset(2, Engine::Ask::Confirmado);
+		sleepS(0.4);
+		EXPECT(r.A.count(Cam::isRecall) == rc + 1, "preset pelo painel funciona");
+		r.e.uiStop();
+		sleepS(0.3);
+		EXPECT(!r.A.moving(), "Parar funciona com o joystick desativado");
+	}
+	if (want("j3-reativar-inclinado")) {
+		std::printf("\n[J3] Reativar com o analógico inclinado (e um botão apertado)\n");
+		Rig r(19920);
+		r.start();
+		setJoy(r.e, false);
+		sleepS(0.5);
+		g_js.x = 0.8;   // o outro programa usa o controle: o analógico está inclinado
+		g_js.button = 2; // e o X (Parar) está apertado
+		r.A.clear();
+		r.e.takeMessages();
+		setJoy(r.e, true);
+		sleepS(1.5);
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(r.A.count(Cam::isDrive) == 0 && !r.A.driving(), "analógico inclinado ao reativar: a câmera não se move");
+		EXPECT(hasMsg(m, "solte-o no centro"), "o painel pede para soltar o analógico");
+		EXPECT(r.e.status().waitingNeutral, "a linha de estado mostra \"Solte o analógico\"");
+		EXPECT(!hasMsg(m, "Movimentos parados"), "o botão que já estava apertado não disparou");
+		g_js.button = -1;
+		g_js.x = 0;
+		sleepS(0.3);
+		EXPECT(!r.e.status().waitingNeutral, "analógico no centro: liberado");
+		g_js.x = 0.8;
+		sleepS(0.5);
+		EXPECT(r.A.driving(), "depois do centro, o analógico move a câmera");
+		g_js.x = 0;
+		sleepS(0.3);
+		pressButton(2);
+		sleepS(0.3);
+		EXPECT(hasMsg(r.e.takeMessages(), "Movimentos parados"), "o botão solto e apertado de novo funciona");
+	}
+	if (want("j4-reativar-centro")) {
+		std::printf("\n[J4] Reativar com o analógico no centro\n");
+		Rig r(19930);
+		r.start();
+		setJoy(r.e, false);
+		sleepS(0.5);
+		g_js.x = 0;
+		setJoy(r.e, true);
+		sleepS(1.0);
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(hasMsg(m, "Joystick ativado") && hasMsg(m, "Controle conectado"), "reativado e conectado de novo");
+		EXPECT(!r.e.status().waitingNeutral, "sem espera: o analógico já estava no centro");
+		EXPECT(r.A.count(Cam::isDrive) == 0, "nenhum movimento sozinho ao reativar");
+		g_js.x = 0.8;
+		sleepS(0.5);
+		EXPECT(r.A.driving(), "o analógico move a câmera");
+		g_js.x = 0;
+		sleepS(0.3);
+		EXPECT(!r.A.driving(), "ao soltar, para");
+	}
+	if (want("j5-reativar-sem-controle")) {
+		std::printf("\n[J5] Reativar com o GameSir indisponível (desligado ou com outro problema)\n");
+		Rig r(19940);
+		r.start();
+		setJoy(r.e, false);
+		sleepS(0.5);
+		g_js.connected = false;
+		r.e.takeMessages();
+		setJoy(r.e, true);
+		sleepS(5.0);
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(hasMsg(m, "não foi encontrado"), "avisa que o GameSir não foi encontrado");
+		EXPECT(r.e.settings()->joystickEnabled, "a preferência continua \"ativo\" (não muda sozinha)");
+		EXPECT(r.A.count(Cam::isDrive) == 0, "nenhum movimento");
+		g_js.connected = true; // o controle volta: o plug-in continua procurando
+		sleepS(1.0);
+		EXPECT(hasMsg(r.e.takeMessages(), "Controle conectado"), "quando o controle aparece, o plug-in volta a usá-lo");
+	}
+	if (want("j6-desconectar-reconectar")) {
+		std::printf("\n[J6] Joystick ativo: GameSir desconecta no meio do movimento e volta inclinado\n");
+		Rig r(19950);
+		r.start();
+		g_js.x = 0.8;
+		sleepS(0.6);
+		double t = monoNow();
+		g_js.connected = false;
+		sleepS(0.5);
+		double ts = firstAfter(r.A, t, Cam::isPtStop);
+		EXPECT(ts > 0 && ts - t < 0.3 && !r.A.driving(), "queda do controle: STOP (como na v1.2.2)");
+		r.A.clear();
+		g_js.connected = true; // volta com o analógico ainda inclinado
+		sleepS(1.2);
+		EXPECT(r.A.count(Cam::isDrive) == 0, "voltou inclinado: não move até passar pelo centro");
+		g_js.x = 0;
+		sleepS(0.3);
+		g_js.x = 0.8;
+		sleepS(0.5);
+		EXPECT(r.A.driving(), "depois do centro, move");
+		g_js.x = 0;
+		sleepS(0.3);
+	}
+	if (want("j7-alternar-varias-vezes")) {
+		std::printf("\n[J7] Ativar e desativar 20 vezes com o analógico mexendo\n");
+		Rig r(19960);
+		r.start();
+		int s0 = g_js.suspends, badDrives = 0;
+		for (int i = 0; i < 20; i++) {
+			g_js.x = (i % 3) ? 0.7 : 0.0;
+			setJoy(r.e, false);
+			sleepS(0.25);
+			double t = monoNow();
+			sleepS(0.3);
+			badDrives += countAfter(r.A, t, Cam::isDrive);
+			if (r.A.driving())
+				badDrives++;
+			g_js.x = 0;
+			setJoy(r.e, true);
+			sleepS(0.4);
+		}
+		INFO("solturas do controle: %d; movimentos com o joystick desativado: %d", g_js.suspends - s0, badDrives);
+		EXPECT(g_js.suspends - s0 == 20, "cada desativação soltou o controle");
+		EXPECT(badDrives == 0, "nenhum movimento com o joystick desativado");
+		EXPECT(!r.A.driving(), "a câmera terminou parada");
 	}
 
 	std::printf("\nRESULTADO: %d falha(s) (%d verificações)\n", g_bad, g_good + g_bad);
