@@ -66,6 +66,7 @@ void Controller::setCamera(const Camera &cam)
 		zoomRep_.cancel();
 		focusRep_.cancel();
 		holdForOff_ = false;
+		offHoldAllowed_ = true;
 		deferred_.clear();
 		deferredPend_.reset();
 		pendingReconnectStop_ = false;
@@ -327,6 +328,8 @@ void Controller::applyZoom(int zoom, double now)
 
 void Controller::applyFocus(int dir, double now)
 {
+	if (dir != 0 && sentFocus_ == 0)
+		takeovers_++; // foco à mão também é ação do operador: cancela a IA agendada pela cena
 	if (dir != sentFocus_) {
 		tx(visca::focus(cam_.viscaAddress, dir));
 		sentFocus_ = dir;
@@ -792,10 +795,10 @@ void Controller::dropTracking(const char *why, double now)
 		return;
 	if (!trackOff_.empty()) {
 		tx(trackOff_);
-	} else {
+	} else if (offHoldAllowed_) {
 		holdForOff_ = true;
 		holdUntil_ = now + 2.0;
-	}
+	} // página web fora do ar: o "desligar" vai de novo pelo motor, mas o movimento sai já
 	tracking_ = false;
 	trackUnknown_ = false;
 	trackDroppedId_ = cam_.id;
@@ -809,6 +812,22 @@ std::string Controller::takeTrackingDropped()
 	std::string id;
 	id.swap(trackDroppedId_);
 	return id;
+}
+
+void Controller::setOffHoldAllowed(bool allowed)
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	offHoldAllowed_ = allowed;
+	if (!allowed && holdForOff_) {
+		holdForOff_ = false;
+		flushDeferred();
+	}
+}
+
+void Controller::holdUntilNeutral()
+{
+	std::lock_guard<std::recursive_mutex> g(mu_);
+	requireNeutral_ = true;
 }
 
 void Controller::releaseHold()

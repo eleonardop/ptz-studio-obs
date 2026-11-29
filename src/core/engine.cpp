@@ -255,6 +255,9 @@ void Engine::applySettings(const Settings &in)
 		bool wasMoving = ctl_->movingAny();
 		auto oldClient = activeClient();
 		ctl_->stopAll("troca de câmera"); // ainda vai para a câmera antiga
+		// analógico ainda inclinado (troca de câmera ou "Aplicar configurações" que reconecta a ativa):
+		// só volta a mover depois de passar pelo centro
+		ctl_->holdUntilNeutral();
 		const Camera *oc = old ? old->findCamera(oldActive) : nullptr;
 		if (wasMoving && oldClient && oc) {
 			Farewell f;
@@ -315,6 +318,12 @@ void Engine::applySettings(const Settings &in)
 		}
 	}
 	syncControllerTracking();
+	// trocar de câmera é ação do operador nas duas: a IA agendada por uma cena para elas não vale mais
+	// (as cenas não trocam a câmera ativa: só o painel, o controle e os atalhos)
+	if (!oldActive.empty() && oldActive != activeId_) {
+		cancelTrackAfter(oldActive, "você trocou de câmera");
+		cancelTrackAfter(activeId_, "você trocou de câmera");
+	}
 	wakeLoop();
 	{
 		std::lock_guard<std::mutex> g(trackMu_);
@@ -563,13 +572,42 @@ void Engine::uiStop()
 	if (probe && !probe->exchange(true))
 		post("Teste de recursos interrompido (Parar).");
 	auto s = settings();
-	const Camera *cam = s->findCamera(activeId());
-	if (cam && cam->trackCmd != TrackCmd::Nenhum && (trackingOn("") || ctl_->tracking() || ctl_->trackingUnknown()))
-		setTracking("", false);
+	std::string id = activeId();
+	const Camera *cam = s->findCamera(id);
+	auto c = activeClient();
+	bool linked = c && c->state() == LinkState::Conectado;
+	// a mensagem diz só o que aconteceu: "parados" com a IA ainda ligada (rede caída, página fora do ar)
+	// ou com outra câmera rastreando levava o operador a achar que nada mais se movia
+	std::string aiNote;
+	if (cam && cam->trackCmd != TrackCmd::Nenhum && (trackingOn("") || ctl_->tracking() || ctl_->trackingUnknown())) {
+		bool sent = setTracking("", false);
+		if (!sent)
+			aiNote = " ATENÇÃO: o rastreamento por IA NÃO foi desligado; a câmera pode continuar se movendo sozinha "
+				 "(desligue pelo controle remoto).";
+		else if (cam->trackCmd == TrackCmd::Http)
+			aiNote = " O rastreamento por IA ainda está sendo desligado pela página da câmera (aguarde a confirmação).";
+	}
 	uiDx_ = uiDy_ = uiZoom_ = uiFocus_ = 0;
 	ctl_->operatorStop();
 	wakeLoop();
-	post("Movimentos parados");
+	std::string others;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		for (auto &k : s->cameras) {
+			if (k.id == id || k.trackCmd == TrackCmd::Nenhum)
+				continue;
+			auto t = trackOn_.find(k.id);
+			if (t != trackOn_.end() && t->second)
+				others += (others.empty() ? "" : ", ") + k.name;
+		}
+	}
+	std::string name = cam ? cam->name : std::string("câmera");
+	std::string msg = linked ? "Movimentos parados" + (s->cameras.size() > 1 ? " (" + name + ")" : std::string()) + "."
+				 : "Sem conexão com a " + name + ": a parada NÃO chegou à câmera.";
+	msg += aiNote;
+	if (!others.empty())
+		msg += " O rastreamento por IA continua ligado em: " + others + " (Parar vale só para a câmera ativa).";
+	post(msg);
 }
 
 void Engine::autoFocus(bool on)
@@ -698,7 +736,7 @@ void Engine::recallPresetOn(const std::string &cameraId, int slot, bool trackAft
 		bool live;
 		{
 			std::lock_guard<std::mutex> g(mu_);
-			live = live_.count(id) > 0;
+			live = liveOrUnknownLocked(id);
 		}
 		double lf = live && s->liveLimitSpeed ? s->liveSpeedPercent / 100.0 : 1.0;
 		speedPkt = visca::presetSpeed(addr, cam->presetSpeedCmd, slot, Controller::presetGrade(s->motion, *cam, lf));
@@ -1129,7 +1167,7 @@ void Engine::loop()
 		bool live;
 		{
 			std::lock_guard<std::mutex> g(mu_);
-			live = live_.count(activeId_) > 0;
+			live = liveOrUnknownLocked(activeId_); // sem saber se está no ar = no ar (também na velocidade)
 		}
 		ctl_->setLiveFactor(live && s->liveLimitSpeed ? s->liveSpeedPercent / 100.0 : 1.0);
 
@@ -1153,8 +1191,12 @@ void Engine::loop()
 			if (cam && cam->trackCmd == TrackCmd::Http) {
 				{
 					std::lock_guard<std::mutex> g(trackMu_);
-					httpJobs_.push_back({cam->ip, "/cgi-bin/ptzctrl.cgi?post_aimode&Off", cam->name, cam->httpPort,
-							     cam->id, 0});
+					bool queued = false; // página lenta ou fora do ar: um "desligar" na fila basta
+					for (auto &j : httpJobs_)
+						queued = queued || (j.camId == cam->id && j.kind == 0);
+					if (!queued)
+						httpJobs_.push_back({cam->ip, "/cgi-bin/ptzctrl.cgi?post_aimode&Off", cam->name,
+								     cam->httpPort, cam->id, 0});
 				}
 				trackCv_.notify_all();
 			}
@@ -1347,7 +1389,7 @@ void Engine::syncControllerTracking()
 	std::lock_guard<std::recursive_mutex> tg(trackSetMu_);
 	auto s = settings();
 	std::string id, probing;
-	bool on = false, known = true;
+	bool on = false, known = true, pageDown = false;
 	{
 		std::lock_guard<std::mutex> g(mu_);
 		id = activeId_;
@@ -1356,9 +1398,11 @@ void Engine::syncControllerTracking()
 		auto k = trackKnown_.find(id);
 		known = k == trackKnown_.end() || k->second;
 		probing = probing_;
+		pageDown = httpDown_.count(id) > 0;
 	}
 	const Camera *cam = s->findCamera(id);
 	bool has = cam && cam->trackCmd != TrackCmd::Nenhum;
+	ctl_->setOffHoldAllowed(!pageDown);
 	ctl_->setTracking(on && has, cam ? trackOffPacket(*cam) : Bytes{}, has && !known);
 	ctl_->setQuiet(!probing.empty() && probing == id);
 }
@@ -1432,12 +1476,13 @@ bool Engine::setTracking(const std::string &cameraId, bool on, Ask ask)
 		uiDx_ = uiDy_ = uiZoom_ = uiFocus_ = 0;
 	}
 	double now = monoNow();
-	if (cam->trackCmd == TrackCmd::Http) {
+	bool viaPage = cam->trackCmd == TrackCmd::Http;
+	if (viaPage) {
 		{
 			std::lock_guard<std::mutex> g(trackMu_);
 			httpJobs_.push_back({cam->ip,
 					     on ? "/cgi-bin/ptzctrl.cgi?post_aimode&Single_Track" : "/cgi-bin/ptzctrl.cgi?post_aimode&Off",
-					     cam->name, cam->httpPort, cam->id, on ? 1 : 0});
+					     cam->name, cam->httpPort, cam->id, on ? 1 : 0, true});
 		}
 		trackCv_.notify_all();
 	} else {
@@ -1464,8 +1509,13 @@ bool Engine::setTracking(const std::string &cameraId, bool on, Ask ask)
 		trackWake_ = true;
 	}
 	trackCv_.notify_all();
-	post(std::string("Rastreamento por IA ") + (on ? "ligado" : "desligado") + (isActive ? "" : " (" + cam->name + ")") +
-	     (on && isActive ? ". Mexer nas setas ou no controle desliga." : "."));
+	if (viaPage) // o resultado só aparece quando a página responder (antes dizia "desligado" sem saber)
+		post(std::string(on ? "Ligando" : "Desligando") + " o rastreamento por IA pela página da " + cam->name +
+		     "...");
+	else
+		post(std::string("Rastreamento por IA ") + (on ? "ligado" : "desligado") +
+		     (isActive ? "" : " (" + cam->name + ")") +
+		     (on && isActive ? ". Mexer nas setas ou no controle desliga." : "."));
 	return true;
 }
 
@@ -1493,6 +1543,19 @@ void Engine::setProbing(const std::string &cameraId, bool on, std::shared_ptr<st
 	trackCv_.notify_all();
 }
 
+// A página web respondeu: o movimento do operador volta a esperar o "desligar" dela (até 2 s).
+void Engine::pageAnswered(const std::string &camId)
+{
+	bool was, isActive;
+	{
+		std::lock_guard<std::mutex> g(mu_);
+		was = httpDown_.erase(camId) > 0;
+		isActive = camId == activeId_;
+	}
+	if (was && isActive)
+		ctl_->setOffHoldAllowed(true);
+}
+
 // Comandos e leituras pela página web da câmera (podem demorar: fora do ciclo de controle).
 void Engine::runHttpJobs()
 {
@@ -1507,6 +1570,7 @@ void Engine::runHttpJobs()
 			int code = http::get(j.ip, j.port, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &body);
 			if (code != 200)
 				continue;
+			pageAnswered(j.camId);
 			int state = -1;
 			{
 				std::lock_guard<std::mutex> g(trackMu_);
@@ -1543,7 +1607,7 @@ void Engine::runHttpJobs()
 		}
 		int code = http::get(j.ip, j.port, j.path, 2000);
 		bool ok = code == 200;
-		bool isActive;
+		bool isActive, firstFail = false;
 		{
 			std::lock_guard<std::recursive_mutex> tg(trackSetMu_);
 			std::lock_guard<std::mutex> g(mu_);
@@ -1554,23 +1618,79 @@ void Engine::runHttpJobs()
 				} else {
 					trackKnown_[j.camId] = false; // pode ter continuado ligado
 				}
+				firstFail = httpDown_.insert(j.camId).second;
 			}
 		}
 		if (!ok) {
-			post(j.camName + (j.kind == 1 ? ": a página da câmera não respondeu; o rastreamento NÃO foi ligado."
-						     : ": a página da câmera não respondeu; não dá para saber se o rastreamento desligou."));
+			// o aviso sai na 1ª falha (ou quando o operador pediu): antes repetia a cada movimento
+			if (firstFail || j.announce)
+				post(j.camName +
+				     (j.kind == 1 ? ": a página da câmera não respondeu; o rastreamento NÃO foi ligado."
+						  : ": a página da câmera não respondeu; não dá para saber se o rastreamento desligou. "
+						    "Os movimentos manuais continuam funcionando; se a câmera seguir alguém sozinha, "
+						    "desligue pelo controle remoto."));
 			if (isActive)
-				syncControllerTracking();
+				syncControllerTracking(); // também libera o movimento: ele não espera mais pela página
+		} else {
+			pageAnswered(j.camId);
 		}
 		if (j.kind == 0 && isActive)
 			ctl_->releaseHold(); // o movimento do operador esperava o "desligar"
-		if (ok) {
-			// aprende o texto da página neste estado (a leitura periódica compara com ele)
-			std::string b;
-			if (http::get(j.ip, j.port, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b) == 200) {
-				std::lock_guard<std::mutex> g(trackMu_);
-				(j.kind == 1 ? httpBodies_[j.camId].on : httpBodies_[j.camId].off) = b;
+		if (!ok)
+			continue;
+		// Confere o estado pela página e aprende o texto dela neste estado (a leitura periódica compara com ele).
+		// "Resposta 200" só quer dizer que a página aceitou o pedido: ela só CONFIRMA quando o texto bate com o
+		// estado pedido, e só DESMENTE quando os dois textos já são conhecidos, diferentes, e ela mostra o oposto.
+		std::string b;
+		int verdict = 0; // 1 = confirmado; 0 = sem como conferir; -1 = a página mostra o estado oposto
+		// o teste de recursos provou que o texto da página muda com o estado (prova automática): basta conhecer o
+		// texto do outro estado para desmentir
+		bool showsState = false;
+		{
+			auto cs = settings();
+			const Camera *pc = cs->findCamera(j.camId);
+			showsState = pc && pc->trackStatus;
+		}
+		if (http::get(j.ip, j.port, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b) == 200) {
+			std::lock_guard<std::mutex> g(trackMu_);
+			auto &hb = httpBodies_[j.camId];
+			std::string &mine = j.kind == 1 ? hb.on : hb.off;
+			const std::string &other = j.kind == 1 ? hb.off : hb.on;
+			bool bothKnown = !hb.on.empty() && !hb.off.empty() && hb.on != hb.off;
+			if ((bothKnown || (showsState && !other.empty())) && b == other) {
+				verdict = -1; // não aprende: o texto continua sendo o do outro estado
+			} else {
+				if (bothKnown && b == mine)
+					verdict = 1;
+				mine = b;
 			}
+		}
+		bool firstDisobey = false;
+		{
+			std::lock_guard<std::recursive_mutex> tg(trackSetMu_);
+			std::lock_guard<std::mutex> g(mu_);
+			if (verdict < 0) {
+				if (j.kind == 1)
+					trackOn_[j.camId] = false;
+				else
+					trackKnown_[j.camId] = false; // IA?: nenhum reforço de parada; o próximo movimento tenta de novo
+				firstDisobey = httpDisobey_.insert(j.camId).second;
+			} else if (verdict > 0) {
+				httpDisobey_.erase(j.camId);
+			}
+		}
+		if (verdict < 0) {
+			if (isActive)
+				syncControllerTracking();
+			if (firstDisobey || j.announce) // uma vez (não a cada movimento)
+				post(j.camName +
+				     (j.kind == 1 ? ": a página aceitou o pedido, mas mostra o rastreamento DESLIGADO (não ligou)."
+						  : ": a página aceitou o pedido, mas mostra o rastreamento AINDA LIGADO. Se a câmera "
+						    "seguir alguém sozinha, desligue pelo controle remoto."));
+		} else if (j.announce) {
+			post("Rastreamento por IA " + std::string(j.kind == 1 ? "ligado" : "desligado") + " (" + j.camName +
+			     (verdict > 0 ? ", confirmado pela página da câmera)" : ": a página aceitou o comando)") +
+			     (j.kind == 1 && isActive ? ". Mexer nas setas ou no controle desliga." : "."));
 		}
 	}
 }

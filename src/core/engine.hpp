@@ -159,6 +159,7 @@ private:
 	void cancelTrackAfter(const std::string &id, const std::string &why); // id vazio = todas
 	void serviceFarewell(double now);
 	void runHttpJobs();
+	void pageAnswered(const std::string &camId);
 	void pollTrackingStatus(const std::shared_ptr<const Settings> &s);
 	void onBackgroundResponse(const std::string &id, const Response &r);
 	void trackLoop();
@@ -253,7 +254,13 @@ private:
 		int port = 80;
 		std::string camId;
 		int kind = 0; // 0 = desligar, 1 = ligar, 2 = ler o estado
+		bool announce = false; // pedido pelo botão, Parar ou cena: avisa o resultado quando a página responder
 	};
+	// câmeras cuja página web não respondeu ao último pedido (sob mu_): o movimento do operador não espera
+	// mais pelo "desligar" e o aviso de falha sai uma vez só, até a página voltar a responder
+	std::set<std::string> httpDown_;
+	// câmeras cuja página aceitou o último pedido mas mostrou o estado oposto (sob mu_): o aviso sai uma vez
+	std::set<std::string> httpDisobey_;
 	// textos da página web depois de ligar e de desligar (aprendidos dos nossos comandos): a leitura periódica
 	// compara com eles (sob trackMu_)
 	struct HttpBodies {

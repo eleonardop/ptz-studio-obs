@@ -909,8 +909,10 @@ void PtzDock::refresh()
 		line += QString("\nSegure: %1 %2%")
 				.arg(QString::fromUtf8(actionName(st.holdingAction)))
 				.arg((int)(st.holdProgress * 100));
-	if (st.live && s.liveLimitSpeed)
-		line += QString("\nNo ar: velocidade limitada a %1%").arg(s.liveSpeedPercent);
+	if ((st.live || st.liveUnknown) && s.liveLimitSpeed)
+		line += QString("\n%1: velocidade limitada a %2%")
+				.arg(st.live ? "No ar" : "Sem saber se está no ar")
+				.arg(s.liveSpeedPercent);
 	if (st.tracking)
 		line += st.trackingPending ? "\nRastreamento por IA: esperando a câmera confirmar" : "\nRastreamento por IA ligado";
 	else if (st.trackingScheduled)

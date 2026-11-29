@@ -24,7 +24,9 @@ struct FeatureProbeOptions {
 	int presetSlot = -1; // preset usado para medir a velocidade (precisa estar longe do Home); -1 = não testar
 	int presetGradeAfter = 12; // velocidade (1..24) deixada na câmera no fim
 	// Pergunta Sim/Não ao operador (bloqueia até a resposta). Nulo = sem perguntas (só provas automáticas).
-	std::function<bool(const std::string &question)> ask;
+	// "abort" deve ser consultado enquanto espera (a cada 200 ms ou menos): verdadeiro = o teste foi parado ou a
+	// câmera entrou no ar; a pergunta sai da tela e devolve Não (o teste desliga a IA e para na hora).
+	std::function<bool(const std::string &question, const std::function<bool()> &abort)> ask;
 	std::function<void(const std::string &)> progress;
 	const std::atomic<bool> *cancel = nullptr;
 	// Consultado antes de cada movimento: falso = parar já (a câmera entrou no ar). Nulo = sempre pode.

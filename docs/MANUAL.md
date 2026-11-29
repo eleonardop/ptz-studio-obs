@@ -12,7 +12,7 @@ LJ510-30X-N).
 ## 1. Instalação
 
 1. Feche o OBS Studio.
-2. Execute `PTZ-Studio-OBS-Instalador-1.2.1.exe` e siga o assistente (ele pede permissão de administrador).
+2. Execute `PTZ-Studio-OBS-Instalador-1.2.2.exe` e siga o assistente (ele pede permissão de administrador).
 3. Abra o OBS. Em **Docks** (menu superior) marque **PTZ Studio** e **PTZ Presets** e arraste os dois para onde
    quiser (ver a seção 3).
 
@@ -58,17 +58,22 @@ da câmera** da aba Câmeras. Ele roda uma vez por câmera:
 2. Em **Preset para medir**, escolha um preset que fique **longe do Home** (a câmera vai do Home até ele duas vezes,
    uma rápida e uma devagar, para medir a diferença).
 3. Clique em **Testar recursos da câmera** e não mexa na câmera até o fim (até 1 minuto). Para interromper, clique em
-   **Parar teste**, feche a janela de configurações ou use **Parar movimentos**: a câmera para onde estiver.
+   **Parar teste**, feche a janela de configurações ou use **Parar movimentos**: a câmera para onde estiver. Se o
+   teste estiver esperando uma resposta sua (Sim/Não) e a câmera entrar no ar, a pergunta some da tela e o teste
+   desliga o rastreamento na hora.
 
 O teste só marca um comando quando há prova: o estado lido da própria câmera (rastreamento), o tempo de viagem medido
 (velocidade do preset) ou, sem prova automática, a sua resposta Sim/Não. Uma câmera que responde "aceito" para
 qualquer comando não engana o teste. No fim, a câmera volta para onde estava (o teste confere) e o rastreamento fica
 como estava. O teste avisa tudo o que mudou na câmera: a velocidade de ida ao preset fica igual à da barra **Preset**
-do painel. Se a câmera ligar o rastreamento e não desligar pelo comando, aparece um aviso para desligar pelo controle
+do painel. A velocidade que estava gravada antes **não volta**, porque a câmera não informa esse valor pela rede:
+se quiser voltar a ela, anote a do menu da câmera antes do teste. Se a câmera ligar o rastreamento e não desligar pelo comando, aparece um aviso para desligar pelo controle
 remoto (F4).
 
 O resultado aparece embaixo do botão e fica gravado. Também dá para escolher os comandos à mão nas listas
-**Rastreamento por IA** e **Velocidade do preset**. Recurso que a câmera não aceita não aparece no painel.
+**Rastreamento por IA** e **Velocidade do preset**, mas escolha à mão só o que o teste já comprovou nesta câmera: o
+formato de velocidade **81 01 06 01** é fora do padrão e começa igual ao comando de mover. Recurso que a câmera não
+aceita não aparece no painel.
 
 ---
 
@@ -261,12 +266,18 @@ Com o rastreamento ligado, **quem move a câmera é ela mesma**. Para não briga
 1. **Setas, analógico ou zoom desligam o rastreamento** e devolvem o comando a você na hora ("Rastreamento por IA
    desligado: você assumiu o comando"). Se o analógico estava inclinado quando você ligou o rastreamento, solte-o
    primeiro. Com o rastreamento pela página web da câmera, o primeiro movimento espera a página confirmar que
-   desligou (no máximo 2 segundos).
+   desligou (no máximo 2 segundos). Se a página não responder (senha, porta ou rede), aparece um aviso **uma vez** e os
+   movimentos manuais continuam funcionando sem esperar; o plug-in tenta desligar de novo a cada movimento, mas
+   **não consegue garantir** que a IA desligou: se a câmera seguir alguém sozinha, desligue pelo controle remoto.
 2. **Nenhuma parada automática vai para uma câmera que está rastreando** (nem ao trocar de câmera nem ao fechar o OBS):
    ela continuaria rastreando de qualquer jeito, e a parada só atrapalharia. O STOP de um movimento que **você** fez
    sai sempre. Para parar a câmera que rastreia, desligue pelo botão **IA** ou use **Parar movimentos** (atalho ou
    botão X do GameSir), que desliga o rastreamento, para a câmera e cancela o rastreamento agendado pelas cenas.
    Depois de **Parar movimentos**, volte o analógico ao centro antes de mover de novo.
+   **Parar movimentos vale para a câmera ativa do painel.** Se outra câmera estiver com o rastreamento ligado, ela
+   continua, e a mensagem diz qual. A mensagem também avisa quando a parada **não** chegou (câmera sem conexão) ou
+   quando o rastreamento ainda depende da página web confirmar: só "Movimentos parados", sem aviso, quer dizer que a
+   parada e o desligar foram enviados.
 3. **Preset e Home desligam o rastreamento antes de mover.**
 4. **Ligar com a câmera no ar pede confirmação** (a mesma regra dos presets no ar, seção 8). Desligar nunca é
    bloqueado. Sem a **Fonte no OBS**, o plug-in não sabe se a câmera está no ar e pede confirmação do mesmo jeito.
@@ -285,8 +296,8 @@ câmeras que informam o estado). Se a câmera não confirmar um "desligar" do pl
 uma vez; um "ligar" que a câmera não confirmou nunca é reenviado sozinho.
 
 **Rastreamento agendado pelas cenas** ("Ligar" na coluna Rastreamento IA, com preset): ele espera a câmera chegar ao
-preset e é cancelado se, antes disso, você mexer nas setas ou no analógico, mandar outro preset ou o Home, ou apertar
-**Parar movimentos**. Na hora de ligar, se a câmera tiver entrado no ar (ou estiver sem **Fonte no OBS**), ele não
+preset e é cancelado se, antes disso, você mexer nas setas, no analógico, no zoom ou no foco, trocar de câmera,
+mandar outro preset ou o Home, ou apertar **Parar movimentos**. Na hora de ligar, se a câmera tiver entrado no ar (ou estiver sem **Fonte no OBS**), ele não
 liga sozinho: o painel avisa e você liga pelo botão **IA**, que pede confirmação. Cenas configuradas para o
 **Programa** foram feitas para mover a câmera no ar e ligam normalmente. "Desligar" na coluna Rastreamento IA vale na
 hora, mesmo com a câmera no ar.
@@ -304,7 +315,8 @@ Com a **Fonte no OBS** escolhida na aba Câmeras:
 
 * o painel mostra **NO AR** quando a câmera controlada está no Programa;
 * com **Limitar a velocidade enquanto a câmera estiver no ar** ligado, Pan/Tilt e Zoom ficam mais lentos
-  (60% por padrão), para movimentos mais suaves na transmissão;
+  (60% por padrão), para movimentos mais suaves na transmissão. Sem a **Fonte no OBS**, o plug-in não sabe se a
+  câmera está no ar e aplica o mesmo limite (o painel mostra "Sem saber se está no ar: velocidade limitada");
 * **Presets, Home e rastreamento por IA no ar** (eles movem a imagem da transmissão). Sem a **Fonte no OBS**, o
   plug-in não sabe se a câmera está no ar e aplica a mesma proteção (o painel mostra "Sem saber se está no ar"):
   * **Pedir confirmação** (padrão): no painel aparece a pergunta "está no ar... mesmo assim?"; no controle e nos
@@ -359,7 +371,10 @@ O Stream Deck (com o plug-in do OBS) consegue acionar esses atalhos.
 | Barra **Preset** não aparece | A câmera não aceitou nenhum comando de velocidade de preset: ajuste a velocidade no menu ou na página da câmera |
 | Teste de recursos: "a câmera não saiu do lugar" | O preset escolhido em **Preset para medir** está no mesmo lugar do Home: escolha outro |
 | Botão **IA?** | O plug-in ainda não sabe se a câmera está rastreando: o primeiro clique desliga, o segundo liga |
-| "IA agendada pela cena cancelada" | Você mexeu na câmera, mandou outro preset ou apertou Parar antes de ela chegar ao preset da cena |
+| "IA agendada pela cena cancelada" | Você mexeu na câmera (setas, analógico, zoom ou foco), trocou de câmera, mandou outro preset ou apertou Parar antes de ela chegar ao preset da cena |
+| Câmera sempre mais lenta, com "Sem saber se está no ar: velocidade limitada" | Escolha a **Fonte no OBS** da câmera (Configurações › Câmeras) |
+| "a página da câmera não respondeu; não dá para saber se o rastreamento desligou" | Confira a porta da página web e a rede. Os movimentos continuam; desligue a IA pelo controle remoto se a câmera seguir alguém sozinha |
+| "Sem conexão com a câmera: a parada NÃO chegou" | A câmera está sem rede: ela pode continuar o último movimento até a conexão voltar |
 | "a IA da cena NÃO foi ligada" | A câmera entrou no ar (ou está sem Fonte no OBS) antes de chegar ao preset: ligue pelo botão IA |
 | "Sem saber se a câmera está no ar: repita em até 2 s" | Escolha a **Fonte no OBS** da câmera; até lá, presets, Home e IA pedem confirmação |
 | Teste de recursos: "ATENÇÃO: ... NÃO desligou" | Desligue o rastreamento pelo controle remoto da câmera (F4) antes de usar o painel |

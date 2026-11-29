@@ -38,7 +38,7 @@ jobs:
           g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/features-test.cpp $CORE -o features-tsan
           ./features-tsan
 
-      - name: Segurança da IA, das paradas e do teste de recursos (cenários da auditoria da 1.2.0)
+      - name: Segurança da IA, das paradas e do teste de recursos (cenários das auditorias da 1.2.0 e da 1.2.1)
         run: |
           CORE="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp src/core/features.cpp"
           g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -pthread tests/ia-safety-test.cpp $CORE -o ia-asan
@@ -63,8 +63,6 @@ jobs:
   windows:
     name: Plug-in e instalador (Windows x64)
     runs-on: windows-2022
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -125,26 +123,43 @@ jobs:
           Copy-Item tools/medir-desempenho.ps1 release/ptz-studio-obs/
           Compress-Archive -Path release/ptz-studio-obs -DestinationPath "release/PTZ-Studio-OBS-$ver-manual.zip" -Force
 
-      - name: Publicar na página de Releases
-        if: github.event_name != 'pull_request'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ver = (Get-Content buildspec.json -Raw | ConvertFrom-Json).version
-          $tag = "v$ver"
-          $files = @(Get-ChildItem release/PTZ-Studio-OBS-Instalador-*.exe) + @(Get-ChildItem release/PTZ-Studio-OBS-*-manual.zip)
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --target $env:GITHUB_SHA --title "PTZ Studio para OBS $ver" --notes "Instalador para Windows 10/11 e OBS Studio 32 ou mais novo. Veja o manual (MANUAL.md) e o relatório (RELATORIO.md)." $files.FullName
-          } else {
-            gh release upload $tag $files.FullName --clobber
-          }
-          if ($LASTEXITCODE -ne 0) { throw "falha ao publicar" }
-
       - uses: actions/upload-artifact@v4
         with:
           name: PTZ-Studio-OBS-Windows
           path: |
             release/PTZ-Studio-OBS-Instalador-*.exe
             release/PTZ-Studio-OBS-*-manual.zip
+
+  # Publica só depois de TODOS os testes (os de segurança rodam no job Linux). Antes, o job Windows publicava sozinho
+  # e um teste de segurança que falhasse não impedia a publicação do instalador.
+  publicar:
+    name: Publicar na página de Releases (só com todos os testes aprovados)
+    needs: [logica, windows]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: PTZ-Studio-OBS-Windows
+          path: release
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver=$(jq -r .version buildspec.json)
+          tag="v$ver"
+          ls -la release
+          files=$(ls release/PTZ-Studio-OBS-Instalador-*.exe release/PTZ-Studio-OBS-*-manual.zip)
+          sha256sum $files
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" $files --clobber
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "PTZ Studio para OBS $ver" \
+              --notes "Instalador para Windows 10/11 e OBS Studio 32 ou mais novo. Veja o manual (MANUAL.md) e o relatório (RELATORIO.md)." \
+              $files
+          fi

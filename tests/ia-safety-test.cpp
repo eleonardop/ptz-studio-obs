@@ -1,6 +1,7 @@
 // PTZ Studio OBS - testes de segurança do rastreamento por IA, das paradas (STOP), da velocidade do preset e do
 // teste de recursos, com câmeras, página web e GameSir SIMULADOS (Linux). Vieram da auditoria da v1.2.0: cada
-// cenário reproduz um problema encontrado nela e confere a correção da v1.2.1.
+// cenário reproduz um problema encontrado nela e confere a correção da v1.2.1. Os cenários "a..." e "s1" vieram da
+// auditoria da v1.2.1 e conferem a correção da v1.2.2.
 // Uso: ./ia-safety-test [cenário]. Compilar SEM src/platform/joystick-dinput.cpp (o GameSir simulado vem daqui).
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #include "../src/core/engine.hpp"
@@ -1181,7 +1182,8 @@ int main(int argc, char **argv)
 			o.settleMs = 300;
 			o.maxTravelMs = 9000;
 			o.presetGradeAfter = 12;
-			o.ask = ask;
+			if (ask)
+				o.ask = [ask](const std::string &q, const std::function<bool()> &) { return ask(q); };
 			double ts = monoNow();
 			auto rep = probeFeatures(camAt(port), o);
 			for (auto &l : rep.lines)
@@ -1470,6 +1472,403 @@ int main(int argc, char **argv)
 		     stp);
 		INFO("fim: painel IA=%d câmera IA=%d", r.e.trackingOn(r.ca.id), r.A.isTracking());
 		EXPECT(r.e.trackingOn(r.ca.id) == r.A.isTracking(), "depois da corrida, painel e câmera concordam (3 s)");
+	}
+
+	// ======================================================== auditoria da 1.2.1 (cenários A1 a A16, N01, S1 a S4)
+	if (want("a1-troca-cancela-agendada")) {
+		std::printf("\n[A1] IA agendada na A; o operador troca para a B e mexe na B (A fora do ar)\n");
+		Rig r(19800);
+		r.start();
+		r.e.recallPresetOn(r.ca.id, 5, true);
+		sleepS(0.2);
+		r.e.setActiveCamera(r.cb.id);
+		sleepS(0.4);
+		g_js.x = 0.8;
+		sleepS(1.0);
+		g_js.x = 0;
+		sleepS(4);
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(!r.A.isTracking(), "trocar de câmera cancela a IA agendada da câmera anterior");
+		EXPECT(hasMsg(m, "você trocou de câmera"), "o painel avisa que a IA agendada foi cancelada");
+	}
+	if (want("a2-foco-cancela-agendada")) {
+		std::printf("\n[A2] IA agendada; o operador ajusta o foco à mão durante a viagem\n");
+		Rig r(19810);
+		r.start();
+		r.e.recallPresetOn(r.ca.id, 5, true);
+		sleepS(0.3);
+		for (int i = 0; i < 10; i++) {
+			r.e.setUiFocus(1);
+			sleepS(0.1);
+		}
+		r.e.setUiFocus(0);
+		sleepS(4);
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(!r.A.isTracking(), "foco manual cancela a IA agendada");
+	}
+	if (want("a6-parar-sem-mentir")) {
+		std::printf("\n[A6a] Parar com a IA ligada e a rede caída (a câmera continua rastreando)\n");
+		{
+			Rig r(19820);
+			r.start();
+			r.aiOn();
+			sleepS(2.5);
+			r.e.takeMessages();
+			r.A.drop = true;
+			sleepS(10); // o plug-in percebe a queda
+			r.e.uiStop();
+			sleepS(0.3);
+			auto m = r.e.takeMessages();
+			dumpMsgs(m);
+			EXPECT(!(hasMsg(m, "Movimentos parados") && r.A.isTracking()),
+			       "não diz \"Movimentos parados\" com a câmera ainda rastreando");
+			EXPECT(hasMsg(m, "NÃO chegou") && hasMsg(m, "NÃO foi desligado"), "diz que a parada e o desligar não chegaram");
+			r.A.drop = false;
+		}
+		std::printf("\n[A6b] Parar com a IA pela página web e a página travada\n");
+		{
+			Cam A(19824, Trk::Nenhum);
+			Web w(19884);
+			Camera ca = camAt(19824);
+			ca.trackCmd = TrackCmd::Http;
+			ca.httpPort = 19884;
+			g_js.connected = false;
+			Engine e;
+			e.start(settingsFor({ca}, false), nullptr);
+			waitLink(e);
+			e.setTracking(ca.id, true, Engine::Ask::Confirmado);
+			sleepS(1.5);
+			w.ignoreCommands = true;
+			w.delayMs = 2500; // a página não responde a tempo
+			e.takeMessages();
+			e.uiStop();
+			sleepS(0.4);
+			auto m = e.takeMessages();
+			dumpMsgs(m);
+			EXPECT(!hasMsg(m, "Rastreamento por IA desligado"), "não diz \"desligado\" antes de a página confirmar");
+			EXPECT(hasMsg(m, "aguarde a confirmação"), "a mensagem do Parar diz que o desligar ainda depende da página");
+			sleepS(3.5);
+			m = e.takeMessages();
+			dumpMsgs(m);
+			EXPECT(hasMsg(m, "não respondeu"), "sem resposta da página: avisa que não dá para saber se desligou");
+			w.delayMs = 0;
+			e.stop();
+		}
+		std::printf("\n[A6c] Parar com a IA pela página web: a página responde 200, mas não desliga\n");
+		for (int k = 0; k < 2; k++) {
+			// k = 0: textos da página ainda não aprendidos (sem como conferir); k = 1: página que mostra o estado
+			Cam A(19828 + k, Trk::Nenhum);
+			Web w(19886 + k);
+			Camera ca = camAt(19828 + k);
+			ca.trackCmd = TrackCmd::Http;
+			ca.httpPort = 19886 + k;
+			ca.trackStatus = k == 1; // o teste de recursos provou que o texto muda com o estado
+			g_js.connected = false;
+			Engine e;
+			e.start(settingsFor({ca}, false), nullptr);
+			waitLink(e);
+			if (k == 1) { // um ciclo ligar/desligar com a página obedecendo: o plug-in aprende os dois textos
+				e.setTracking(ca.id, true, Engine::Ask::Confirmado);
+				sleepS(0.8);
+				e.setTracking(ca.id, false, Engine::Ask::Confirmado);
+				sleepS(0.8);
+			}
+			e.setTracking(ca.id, true, Engine::Ask::Confirmado);
+			sleepS(0.8);
+			w.ignoreCommands = true; // daqui em diante a página aceita (200) e não obedece
+			e.takeMessages();
+			e.uiStop();
+			sleepS(1.0);
+			auto m = e.takeMessages();
+			dumpMsgs(m);
+			EXPECT(w.tracking, "(a página continua rastreando)");
+			EXPECT(!hasMsg(m, "confirmado pela página"), "não diz \"confirmado\" com a página ainda rastreando");
+			if (k == 1) {
+				EXPECT(hasMsg(m, "AINDA LIGADO"), "página que mostra o estado: avisa que o rastreamento continua ligado");
+				EXPECT(e.status().trackingUnknown, "o botão fica IA? (nenhum reforço de parada; o próximo movimento tenta de novo)");
+			} else {
+				EXPECT(hasMsg(m, "a página aceitou o comando"), "sem como conferir: diz só que a página aceitou");
+			}
+			e.stop();
+		}
+		std::printf("\n[S4] Parar com a IA ligada em outra câmera (não a ativa)\n");
+		{
+			Cam A(19826, Trk::F54), B(19827, Trk::Nenhum);
+			Camera ca = camAt(19826, Trk::F54), cb = camAt(19827);
+			g_js.connected = false;
+			Engine e;
+			Settings s = settingsFor({ca, cb}, false);
+			e.start(s, nullptr);
+			waitLink(e);
+			sleepS(2.6);
+			e.setTracking(ca.id, true, Engine::Ask::Confirmado);
+			sleepS(0.5);
+			e.setActiveCamera(cb.id);
+			sleepS(1.0);
+			e.takeMessages();
+			e.uiStop();
+			sleepS(0.3);
+			auto m = e.takeMessages();
+			dumpMsgs(m);
+			EXPECT(A.isTracking(), "Parar vale para a câmera ativa: a IA da outra continua (como antes)");
+			std::string other = "continua ligado em: " + ca.name;
+			EXPECT(hasMsg(m, other.c_str()), "a mensagem diz em qual câmera o rastreamento continua ligado");
+			e.stop();
+		}
+	}
+	if (want("a7-velocidade-desconhecido")) {
+		std::printf("\n[A7] Limite de velocidade \"no ar\": fora, no ar e sem saber se está no ar\n");
+		int speeds[3] = {0, 0, 0};
+		for (int k = 0; k < 3; k++) {
+			Rig r(19830 + 2 * k);
+			r.start([](Settings &s) {
+				s.liveLimitSpeed = true;
+				s.liveSpeedPercent = 30;
+			});
+			if (k == 1)
+				r.e.setLiveCameras({r.ca.id});
+			if (k == 2)
+				r.e.setLiveCameras({}, {r.ca.id});
+			r.A.clear();
+			g_js.x = 1.0;
+			sleepS(0.8);
+			g_js.x = 0;
+			sleepS(0.3);
+			for (auto &p : r.A.log())
+				if (Cam::isDrive(p.b))
+					speeds[k] = std::max(speeds[k], (int)p.b[4]);
+		}
+		INFO("velocidade máxima do pan enviada: fora=%d, no ar=%d, sem saber=%d", speeds[0], speeds[1], speeds[2]);
+		EXPECT(speeds[1] < speeds[0], "no ar: velocidade limitada");
+		EXPECT(speeds[2] > 0 && speeds[2] <= speeds[1], "sem saber se está no ar: o mesmo limite do no ar");
+	}
+	if (want("a10-pergunta-no-ar")) {
+		std::printf("\n[A10] Teste de recursos (A3, sem estado): a câmera entra no ar com a pergunta \"ligou?\" na tela\n");
+		Cam A(19840, Trk::FA3);
+		Camera ca = camAt(19840);
+		g_js.connected = false;
+		Engine e;
+		e.start(settingsFor({ca}, false), nullptr);
+		waitLink(e);
+		auto cancel = std::make_shared<std::atomic<bool>>(false);
+		FeatureProbeOptions o;
+		o.presetSlot = -1;
+		o.cancel = cancel.get();
+		o.mayMove = [&e, id = ca.id] { return e.liveInfo(id) != LiveInfo::NoAr; };
+		std::atomic<int> aborted{0};
+		// como a janela: espera o operador (6 s), consultando "abort" a cada 200 ms
+		o.ask = [&aborted](const std::string &, const std::function<bool()> &abort) {
+			double t = monoNow();
+			while (monoNow() - t < 6.0) {
+				if (abort && abort()) {
+					aborted++;
+					return false;
+				}
+				sleepS(0.2);
+			}
+			return true;
+		};
+		e.setProbing(ca.id, true, cancel);
+		FeatureReport rep;
+		std::thread th([&] { rep = probeFeatures(ca, o); });
+		for (int i = 0; i < 100 && !A.isTracking(); i++)
+			sleepS(0.05);
+		sleepS(0.8);
+		double liveAt = monoNow();
+		e.setLiveCameras({ca.id});
+		double offAt = -1;
+		for (int i = 0; i < 160 && offAt < 0; i++) {
+			if (!A.isTracking())
+				offAt = monoNow();
+			sleepS(0.05);
+		}
+		th.join();
+		e.setProbing(ca.id, false);
+		for (auto &l : rep.lines)
+			INFO("%s", l.c_str());
+		INFO("a IA ficou ligada no ar por %.2f s", offAt > 0 ? offAt - liveAt : -1.0);
+		EXPECT(offAt > 0 && offAt - liveAt < 0.6, "câmera no ar durante a pergunta: o teste desliga a IA em menos de 0,6 s");
+		EXPECT(aborted == 1 && rep.stoppedOnAir, "a pergunta foi retirada e o teste parou por causa do no ar");
+		EXPECT(!rep.trackLeftOn, "pergunta interrompida não vira \"ligou e não desligou\"");
+		e.stop();
+	}
+	if (want("a11-http-fora-do-ar")) {
+		std::printf("\n[A11/N01] IA pela página web, estado IA? e página fora do ar: o operador continua no comando\n");
+		Cam A(19850, Trk::Nenhum);
+		Camera ca = camAt(19850);
+		ca.trackCmd = TrackCmd::Http;
+		ca.httpPort = 19851; // ninguém escuta
+		g_js.connected = false;
+		Engine e;
+		e.start(settingsFor({ca}, false), nullptr);
+		waitLink(e);
+		sleepS(0.5);
+		A.clear();
+		e.takeMessages();
+		double t = monoNow();
+		for (int i = 0; i < 40; i++) {
+			e.setUiArrow(1, 0);
+			sleepS(0.1);
+		}
+		e.setUiArrow(0, 0);
+		sleepS(0.5);
+		double d = firstAfter(A, t, Cam::isDrive);
+		auto m = e.takeMessages();
+		int fails = 0;
+		for (auto &x : m)
+			if (x.find("não respondeu") != std::string::npos)
+				fails++;
+		dumpMsgs(m);
+		INFO("1º comando de movimento %.0f ms depois de apertar a seta; avisos de falha da página: %d",
+		     d > 0 ? (d - t) * 1000 : -1.0, fails);
+		EXPECT(d > 0 && d - t < 2.5, "o movimento sai (no máximo depois da espera de 2 s pelo \"desligar\")");
+		EXPECT(A.count(Cam::isDrive) >= 10, "a seta segurada continua movendo a câmera");
+		EXPECT(fails == 1, "o aviso de página fora do ar aparece uma vez (antes, dezenas)");
+		EXPECT(!A.driving(), "ao soltar, a câmera para");
+		// segunda vez: o movimento sai na hora (não espera mais a página)
+		A.clear();
+		t = monoNow();
+		for (int i = 0; i < 5; i++) {
+			e.setUiArrow(-1, 0);
+			sleepS(0.1);
+		}
+		e.setUiArrow(0, 0);
+		sleepS(0.4);
+		d = firstAfter(A, t, Cam::isDrive);
+		INFO("2º movimento: %.0f ms", d > 0 ? (d - t) * 1000 : -1.0);
+		EXPECT(d > 0 && d - t < 0.3, "com a página fora do ar, o próximo movimento sai sem esperar");
+		e.stop();
+	}
+	if (want("a11b-http-volta")) {
+		std::printf("\n[A11b] Página web volta a responder: depois da 1ª resposta, o movimento volta a esperar o \"desligar\"\n");
+		Cam A(19860, Trk::Nenhum);
+		Camera ca = camAt(19860);
+		ca.trackCmd = TrackCmd::Http;
+		ca.httpPort = 19861;
+		g_js.connected = false;
+		Engine e;
+		e.start(settingsFor({ca}, false), nullptr);
+		waitLink(e);
+		sleepS(0.5);
+		for (int i = 0; i < 8; i++) { // página fora do ar: falha e libera
+			e.setUiArrow(1, 0);
+			sleepS(0.1);
+		}
+		e.setUiArrow(0, 0);
+		sleepS(0.6);
+		{
+			Web w(19861); // a página volta
+			w.tracking = true;
+			sleepS(0.3);
+			e.takeMessages();
+			A.clear();
+			double t = monoNow();
+			for (int i = 0; i < 12; i++) {
+				e.setUiArrow(1, 0);
+				sleepS(0.1);
+			}
+			e.setUiArrow(0, 0);
+			sleepS(0.5);
+			double d = firstAfter(A, t, Cam::isDrive);
+			dumpMsgs(e.takeMessages());
+			double off = w.offAt.load();
+			INFO("página desligou %.0f ms depois; 1º movimento %.0f ms depois", off > 0 ? (off - t) * 1000 : -1.0,
+			     d > 0 ? (d - t) * 1000 : -1.0);
+			EXPECT(!w.tracking, "a página recebeu o \"desligar\"");
+			EXPECT(d > 0 && off > 0, "o movimento saiu");
+			// a página respondeu: daqui em diante o 1º movimento volta a esperar o "desligar" (proteção do R12)
+			e.setTracking(ca.id, true, Engine::Ask::Confirmado);
+			sleepS(0.6);
+			EXPECT(w.tracking, "ligada pela página");
+			w.delayMs = 400;
+			w.offAt = -1;
+			A.clear();
+			t = monoNow();
+			for (int i = 0; i < 12; i++) {
+				e.setUiArrow(1, 0);
+				sleepS(0.1);
+			}
+			e.setUiArrow(0, 0);
+			sleepS(0.5);
+			d = firstAfter(A, t, Cam::isDrive);
+			off = w.offAt.load();
+			INFO("página desligou %.0f ms depois; 1º movimento %.0f ms depois", off > 0 ? (off - t) * 1000 : -1.0,
+			     d > 0 ? (d - t) * 1000 : -1.0);
+			EXPECT(off > 0 && d > off, "o movimento esperou a página desligar a IA");
+			w.delayMs = 0;
+		}
+		e.stop();
+	}
+	if (want("a15-velocidade-original")) {
+		std::printf("\n[A15/R06] Velocidade original da câmera (20) diferente da barra (12)\n");
+		Cam c(19870, Trk::Nenhum, Spd::F0601);
+		{
+			std::lock_guard<std::mutex> g(c.mu);
+			c.grade = 20;
+		}
+		FeatureProbeOptions o;
+		o.presetSlot = 0; // perto do Home: não dá prova; mesmo assim a velocidade foi mexida
+		o.settleMs = 300;
+		o.maxTravelMs = 9000;
+		o.presetGradeAfter = 12;
+		auto rep = probeFeatures(camAt(19870), o);
+		bool warned = false;
+		for (auto &l : rep.lines) {
+			INFO("%s", l.c_str());
+			warned = warned || l.find("Alterado na câmera: velocidade") != std::string::npos;
+		}
+		INFO("velocidade da câmera: antes 20, depois %d", c.getGrade());
+		EXPECT(c.getGrade() == 12, "termina com a velocidade da barra Preset (nem a máxima nem a mínima do teste)");
+		EXPECT(warned, "o resultado avisa que a velocidade gravada na câmera mudou (a original não pode ser lida)");
+	}
+	if (want("a16-sonda-pagina-cancelada")) {
+		std::printf("\n[A16] Teste pela página web cancelado durante a 1ª leitura: o \"ligar\" não sai\n");
+		Cam c(19880, Trk::Nenhum);
+		Web w(19881);
+		w.delayMs = 700;
+		Camera ca = camAt(19880);
+		ca.httpPort = 19881;
+		auto cancel = std::make_shared<std::atomic<bool>>(false);
+		FeatureProbeOptions o;
+		o.presetSlot = -1;
+		o.cancel = cancel.get();
+		std::atomic<bool> everOn{false};
+		std::thread th([&] { probeFeatures(ca, o); });
+		for (int i = 0; i < 200 && w.hits == 0; i++)
+			sleepS(0.02);
+		cancel->store(true); // a 1ª leitura da página está em andamento
+		for (int i = 0; i < 100; i++) {
+			everOn = everOn || w.tracking;
+			sleepS(0.03);
+		}
+		th.join();
+		INFO("pedidos à página: %d", w.hits.load());
+		EXPECT(!everOn && !w.tracking, "cancelado: a página não recebeu o \"ligar\"");
+	}
+	if (want("s1-aplicar-com-analogico")) {
+		std::printf("\n[S1] \"Aplicar configurações\" que reconecta a câmera ativa com o analógico inclinado\n");
+		Rig r(19890);
+		r.start();
+		g_js.x = 0.8;
+		sleepS(0.8);
+		EXPECT(r.A.driving(), "a câmera anda pelo analógico");
+		Settings s = *r.e.settings();
+		s.cameras[0].healthCheck = !s.cameras[0].healthCheck; // muda a conexão: reconecta
+		r.e.applySettings(s);
+		waitLink(r.e);
+		sleepS(1.5);
+		bool moved = r.A.driving();
+		INFO("depois de aplicar, com o analógico ainda inclinado: câmera andando = %s", moved ? "sim" : "não");
+		EXPECT(!moved, "não volta a mover sem o analógico passar pelo centro");
+		g_js.x = 0;
+		sleepS(0.4);
+		g_js.x = 0.8;
+		sleepS(0.6);
+		EXPECT(r.A.driving(), "depois de passar pelo centro, volta a mover");
+		g_js.x = 0;
+		sleepS(0.4);
 	}
 
 	std::printf("\nRESULTADO: %d falha(s) (%d verificações)\n", g_bad, g_good + g_bad);

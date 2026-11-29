@@ -363,7 +363,8 @@ static FeatureProbeOptions quickOpts(int slot, std::function<bool(const std::str
 {
 	FeatureProbeOptions o;
 	o.presetSlot = slot;
-	o.ask = std::move(ask);
+	if (ask)
+		o.ask = [ask](const std::string &q, const std::function<bool()> &) { return ask(q); };
 	o.settleMs = 300;
 	o.maxTravelMs = 9000;
 	return o;

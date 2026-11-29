@@ -58,6 +58,9 @@ public:
 	long long takeovers() const { return takeovers_.load(); }
 	// Rastreamento pela página web: o primeiro movimento espera a página confirmar o "desligar" (até 2 s).
 	void releaseHold();
+	// Página web fora do ar: depois de um "desligar" que falhou, o movimento do operador NÃO espera mais
+	// (sem isso, cada movimento ficava preso esperando uma página que não responde). Volta quando ela responder.
+	void setOffHoldAllowed(bool allowed);
 	// Teste de recursos rodando nesta câmera: sem reforços automáticos (cortariam a viagem medida).
 	void setQuiet(bool on) { quiet_ = on; }
 
@@ -78,6 +81,8 @@ public:
 	void safetyStop(const std::string &reason);
 	// "Parar movimentos" (atalho, GameSir): STOP sempre, reforços e o analógico precisa voltar ao centro.
 	void operatorStop();
+	// O analógico (ou seta) ainda inclinado só volta a mover depois de passar pelo centro (reconexão da ativa).
+	void holdUntilNeutral();
 	// Conexão perdida: lembra se havia movimento nosso para mandar o STOP assim que ela voltar.
 	void linkLost(const std::string &reason);
 	void reassertStopIfIdle(double now);
@@ -185,6 +190,7 @@ private:
 	Bytes trackOff_;
 	void dropTracking(const char *why, double now);
 	bool holdForOff_ = false; // esperando a página web desligar a IA antes do 1º movimento
+	bool offHoldAllowed_ = true; // falso: a página falhou no último "desligar" e o movimento não espera
 	double holdUntil_ = -1e9;
 	std::vector<Bytes> deferred_; // preset/Home esperando o "desligar" pela página web
 	std::optional<Pending> deferredPend_;

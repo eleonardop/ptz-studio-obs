@@ -1,4 +1,33 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.1)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.2)
+
+## Versão 1.2.2: correções da auditoria técnica e de segurança da 1.2.1
+
+Os IDs são os do relatório da auditoria da 1.2.1. Cada correção tem um teste automático novo em
+`tests/ia-safety-test.cpp` (cenários `a…` e `s1`, com ASan/UBSan e ThreadSanitizer) ou em `tests/plugin-tests`
+(grupos O e P). Os cenários falhavam na 1.2.1 ou não existiam. Nenhuma proteção de STOP foi retirada.
+
+| ID | Problema na 1.2.1 | Correção na 1.2.2 | Teste |
+|---|---|---|---|
+| N01 | IA pela página web, estado **IA?** e página fora do ar: nenhum movimento manual saía e o aviso se repetia dezenas de vezes | Depois de um "desligar" que falhou, o movimento sai na hora; o "desligar" é tentado de novo a cada movimento (um por vez na fila); o aviso sai uma vez. A espera de até 2 s pelo "desligar" volta quando a página responder | `a11-http-fora-do-ar`, `a11b-http-volta` |
+| P01 | O instalador era publicado antes de os testes de segurança terminarem | Publicação num job próprio, que só roda com o job Linux (testes) e o Windows aprovados | workflow |
+| A10 | Durante a pergunta Sim/Não do teste de recursos, a câmera que entrava no ar seguia com a IA ligada (6 s no teste) | A pergunta confere o "no ar" a cada 200 ms; no ar, ela sai da tela e o teste desliga a IA na hora (0,2 s no teste) | `a10-pergunta-no-ar` |
+| A7 | Sem saber se a câmera está no ar, a velocidade não era limitada | O limite de velocidade do no ar vale também para "sem saber" (Pan/Tilt, zoom e preset); o painel mostra | `a7-velocidade-desconhecido` |
+| S1 | "Aplicar configurações" que reconecta a câmera ativa retomava o movimento com o analógico inclinado | Exige passar pelo centro | `s1-aplicar-com-analogico` |
+| S2, S3 | "Movimentos parados" com a IA ainda ligada (rede caída, página fora do ar) | A mensagem diz o que aconteceu: sem conexão, a parada não chegou; IA não desligada; página ainda confirmando. Pela página, "ligado/desligado" só aparece quando ela responde | `a6-parar-sem-mentir` |
+| R10 (A6b) | Pela página web, "resposta 200" valia como "desligado" mesmo se a página não obedecesse | Só diz "confirmado" quando o texto da página bate com o estado pedido. Se ela mostra o estado oposto (textos já conhecidos, ou página que o teste provou mostrar o estado), avisa uma vez e o botão fica **IA?**. Sem como conferir, diz só que a página aceitou | `a6-parar-sem-mentir` (A6c) |
+| S4 | Parar não dizia que outra câmera continuava rastreando | Mantido o comportamento (Parar vale para a câmera ativa); a mensagem lista as outras câmeras com a IA ligada | `a6-parar-sem-mentir` |
+| A1 | Trocar de câmera não cancelava a IA agendada pela cena | Cancela, na câmera anterior e na nova | `a1-troca-cancela-agendada` |
+| A2 | Foco à mão não cancelava a IA agendada | Cancela | `a2-foco-cancela-agendada` |
+| A16 | No teste pela página web, o "ligar" saía mesmo se o teste fosse parado durante a 1ª leitura | Confere o cancelamento e o no ar entre os passos; o "desligar" sai sempre | `a16-sonda-pagina-cancelada` |
+| R06 | O teste do repositório passava sem reproduzir o risco (original igual à barra) | Teste novo com original 20 e barra 12. A original continua sem poder voltar (não há leitura padrão); o aviso aparece também antes de começar | `a15-velocidade-original` |
+| R08 | Sem teste do lado do plug-in | Sem fonte ou com fonte apagada, o motor recebe "sem saber"; no Programa, "no ar" | `plugin-tests` [O] |
+| R17 | Sem teste | "Desligar IA" da cena com a câmera no ar vai na hora | `plugin-tests` [P] |
+| R26 | Formato `81 01 06 01` (fora do padrão) podia ser escolhido à mão sem prova | Aviso na lista e no manual; continua possível (o teste comprova) | — |
+
+Não mudou nesta versão: **R14** (câmera de suporte parcial não é marcada como IA?: sem comando que a desligue, o IA?
+não teria saída; o aviso do teste continua), **R18** (mais de uma fonte por câmera), **R19** (fechar o OBS deixa a IA
+ligada, por projeto) e **R26** no hardware (só a câmera real dirá como ela trata os comandos fora do padrão). A
+velocidade original de ida ao preset continua sem poder ser devolvida.
 
 ## Versão 1.2.1: correções da auditoria técnica e de segurança da 1.2.0
 
@@ -170,16 +199,21 @@ chamado por duas threads (`tests/engine-safety-test.cpp`).
 **Recursos, rastreamento por IA e velocidade do preset (câmeras simuladas de vários tipos), 11 cenários:**
 `tests/features-test.cpp`, com AddressSanitizer e ThreadSanitizer.
 
-**Segurança da IA, das paradas e do teste de recursos (cenários da auditoria da 1.2.0):** GameSir caindo e Parar com
+**Segurança da IA, das paradas e do teste de recursos (cenários das auditorias da 1.2.0 e da 1.2.1), 97
+verificações:** GameSir caindo e Parar com
 a IA ligada, rede caindo com a IA (inclusive comando perdido), fechar e abrir o OBS com a câmera rastreando, Home e
 preset com a IA, IA agendada pela cena contra o operador e contra o "no ar", troca de câmera, IA mudada pelo controle
 remoto, velocidade do preset no teste, teste de recursos com câmera desligada, lenta, ocupada, com suporte parcial e
-página web enganosa, teste interrompido (Parar, no ar, GameSir), IA pela página web e corrida entre IA e operador
-(`tests/ia-safety-test.cpp`, com AddressSanitizer e ThreadSanitizer).
+página web enganosa, teste interrompido (Parar, no ar, GameSir), IA pela página web e corrida entre IA e operador;
+da 1.2.1: IA agendada contra troca de câmera e foco, mensagens do Parar (rede caída, página travada, outra câmera
+rastreando), limite de velocidade sem saber do no ar, pergunta do teste com a câmera entrando no ar, página web fora
+do ar e de volta, velocidade original do preset, teste pela página cancelado e "Aplicar configurações" com o analógico
+inclinado (`tests/ia-safety-test.cpp`, com AddressSanitizer e ThreadSanitizer).
 
-**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 14 grupos, 40 verificações:** proteção de cena na Prévia (com e
+**Lado OBS/Qt fora do OBS (funções do OBS simuladas), 16 grupos, 46 verificações:** proteção de cena na Prévia (com e
 sem fonte, fonte renomeada), preset esperando a câmera sair do ar, Home só segurando, seta segurada com perda de foco,
-janela por cima e tela travada, confirmação no ar, foco automático e arquivo de configurações (`tests/plugin-tests`).
+janela por cima e tela travada, confirmação no ar, foco automático, arquivo de configurações, "no ar" e "sem saber"
+passados ao motor e "desligar IA" da cena com a câmera no ar (`tests/plugin-tests`).
 
 **Compilação:** o plug-in inteiro também compila sem erros e sem avisos no Linux (OBS 30 / Qt 6.4), além do Windows
 pelo GitHub Actions.

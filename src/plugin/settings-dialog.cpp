@@ -285,6 +285,12 @@ QWidget *SettingsDialog::buildCameras()
 	camPresetSpeed_->addItem("Não usar (a câmera decide)", (int)PresetSpeedCmd::Nenhum);
 	camPresetSpeed_->addItem("VISCA 81 01 06 01", (int)PresetSpeedCmd::Visca0601);
 	camPresetSpeed_->addItem("VISCA 81 01 7E 01 0B (Sony)", (int)PresetSpeedCmd::Sony7E);
+	camPresetSpeed_->setToolTip("Escolha à mão só um formato que o teste comprovou nesta câmera: o 81 01 06 01 é "
+				    "fora do padrão e começa igual ao comando de mover; numa câmera que não o conheça, "
+				    "pode ser lido de outro jeito.");
+	camTrack_->setToolTip("Escolha à mão só um formato que o teste comprovou nesta câmera. Pela página web, "
+			      "se a página não responder, os movimentos manuais continuam, mas o plug-in não consegue "
+			      "desligar a IA.");
 	featSlot_ = spin(-1, 254, 1);
 	featSlot_->setSpecialValueText("não medir");
 	featSlot_->setToolTip("Preset usado para medir a velocidade: escolha um que fique longe do Home");
@@ -480,7 +486,9 @@ void SettingsDialog::testFeatures()
 	}
 	int slot = featSlot_->value();
 	QString moves = slot >= 0 ? QString("A câmera vai se mover (Home e preset %1) por até 1 minuto e depois volta para "
-					    "onde está.")
+					    "onde está.\n\nA velocidade de ida ao preset gravada na câmera vai ficar igual à da "
+					    "barra Preset: a velocidade original não pode ser lida pela rede (anote a do menu da "
+					    "câmera, se quiser voltar a ela).")
 					    .arg(slot)
 				  : QString("A câmera pode ligar o rastreamento por alguns segundos.");
 	QString warn = ls == LiveState::Desconhecido
@@ -513,28 +521,42 @@ void SettingsDialog::testFeatures()
 				self->featResult_->setText(t);
 		});
 	};
-	// pergunta Sim/Não na tela sem travar a saída do OBS (a espera desiste se o teste for parado)
-	opt.ask = [self, cancel](const std::string &q) {
+	// pergunta Sim/Não na tela sem travar a saída do OBS. A espera desiste (e a pergunta sai da tela) se o teste
+	// for parado OU se a câmera entrar no ar: antes a IA ficava ligada no ar até o operador responder.
+	opt.ask = [self, cancel](const std::string &q, const std::function<bool()> &abort) {
 		struct Box {
 			std::mutex m;
 			std::condition_variable cv;
 			bool done = false, yes = false;
+			QPointer<QMessageBox> mb; // só na thread da tela
 		};
 		auto box = std::make_shared<Box>();
 		QString qq = qs(q);
 		QMetaObject::invokeMethod(qApp, [self, box, qq] {
-			auto r = QMessageBox::question(self ? (QWidget *)self.data() : nullptr, "Teste de recursos", qq);
-			{
-				std::lock_guard<std::mutex> g(box->m);
-				box->yes = r == QMessageBox::Yes;
-				box->done = true;
-			}
-			box->cv.notify_all();
+			auto *mb = new QMessageBox(QMessageBox::Question, "Teste de recursos", qq,
+						   QMessageBox::Yes | QMessageBox::No, self ? (QWidget *)self.data() : nullptr);
+			mb->setAttribute(Qt::WA_DeleteOnClose);
+			box->mb = mb;
+			QObject::connect(mb, &QMessageBox::finished, mb, [box, mb](int) {
+				bool yes = mb->clickedButton() == mb->button(QMessageBox::Yes);
+				{
+					std::lock_guard<std::mutex> g(box->m);
+					box->yes = yes;
+					box->done = true;
+				}
+				box->cv.notify_all();
+			});
+			mb->open();
 		});
 		std::unique_lock<std::mutex> lk(box->m);
 		while (!box->done) {
-			if (cancel->load())
+			if (cancel->load() || (abort && abort())) {
+				QMetaObject::invokeMethod(qApp, [box] {
+					if (box->mb)
+						box->mb->reject(); // tira a pergunta da tela (a resposta não vale mais)
+				});
 				return false;
+			}
 			box->cv.wait_for(lk, std::chrono::milliseconds(200));
 		}
 		return box->yes;

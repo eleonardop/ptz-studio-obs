@@ -195,6 +195,7 @@ FeatureReport probeFeatures(const Camera &cam, const FeatureProbeOptions &opt)
 		}
 		return false;
 	};
+	const std::function<bool()> abortAsk = [&] { return halt(); };
 	auto stopNow = [&]() {
 		if (stopSent)
 			return;
@@ -272,15 +273,16 @@ FeatureReport probeFeatures(const Camera &cam, const FeatureProbeOptions &opt)
 			} else if (opt.ask) {
 				sleepMs(800);
 				ok = !halt() && opt.ask("O rastreamento ligou? (aparece o aviso de rastreamento na imagem ou a câmera "
-							 "começa a seguir alguém à frente dela)");
+							 "começa a seguir alguém à frente dela)",
+							 abortAsk);
 				proof = "confirmado por você";
 			}
 			p.command(visca::tracking(a, c.cmd, false));
 			if (ok && !hasStatus && opt.ask && !halt()) {
 				sleepMs(600);
-				if (!opt.ask("E agora, o rastreamento DESLIGOU? (a câmera parou de seguir e o aviso sumiu)")) {
+				if (!opt.ask("E agora, o rastreamento DESLIGOU? (a câmera parou de seguir e o aviso sumiu)", abortAsk)) {
 					ok = false;
-					leftOn = true;
+					leftOn = !halt(); // pergunta interrompida não é resposta "não desligou"
 				}
 			}
 			if (leftOn) {
@@ -303,37 +305,50 @@ FeatureReport probeFeatures(const Camera &cam, const FeatureProbeOptions &opt)
 			say("Testando o rastreamento pela página web da câmera...");
 			std::string b0, b1, b2;
 			int code = http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b0);
-			if (code == 200) {
+			// parado (ou no ar) durante a 1ª leitura: o "ligar" não sai (antes saía e a IA ficava ligada ~1 s)
+			if (code == 200 && !halt()) {
 				int c1 = http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?post_aimode&Single_Track", 1500);
-				sleepMs(600);
-				http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b1);
+				for (int i = 0; i < 6 && !halt(); i++)
+					sleepMs(100);
+				if (!halt())
+					http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b1);
+				// o "desligar" sai sempre (também se parou: é a direção segura)
 				http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?post_aimode&Off", 1500);
-				sleepMs(600);
-				http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b2);
-				bool ok = false;
+				for (int i = 0; i < 6 && !halt(); i++)
+					sleepMs(100);
+				if (!halt())
+					http::get(cam.ip, cam.httpPort, "/cgi-bin/ptzctrl.cgi?get_aimode", 1500, &b2);
+				bool ok = false, autoProof = false;
 				std::string proof;
-				if (c1 == 200 && !b1.empty() && b1 != b0 && b2 == b0) {
+				if (halt()) {
+					// interrompido: sem conclusão
+				} else if (c1 == 200 && !b1.empty() && b1 != b0 && b2 == b0) {
 					ok = true;
+					autoProof = true;
 					proof = "confirmado pela página da câmera (o estado mudou e voltou)";
 				} else if (c1 == 200 && opt.ask && !halt()) {
-					ok = opt.ask("O rastreamento ligou e desligou? (o aviso de rastreamento apareceu na imagem e sumiu)");
+					ok = opt.ask("O rastreamento ligou e desligou? (o aviso de rastreamento apareceu na imagem e sumiu)",
+						     abortAsk);
 					proof = "confirmado por você";
 				}
 				if (ok) {
 					rep.track = TrackCmd::Http;
+					// prova automática = o texto da página muda com o estado: o painel pode conferir os comandos
+					rep.trackStatus = autoProof;
 					rep.trackProof = proof;
 					line("Rastreamento por IA: pela página web da câmera, " + proof + ".");
 				}
 			}
 		}
-		if (rep.track == TrackCmd::Nenhum && !rep.trackLeftOn)
+		if (rep.track == TrackCmd::Nenhum && !rep.trackLeftOn && !halt())
 			line("Rastreamento por IA: nenhum formato funcionou nesta câmera. O botão IA não vai aparecer.");
 		// devolve como estava
 		if (hasStatus && s0 && rep.track != TrackCmd::Nenhum && rep.track != TrackCmd::Http && !halt()) {
 			p.command(visca::tracking(a, rep.track, true));
 			trackSent = false; // ligado de propósito (estava ligado antes)
 			aiBackOn = true;
-		} else if (!hasStatus && rep.track != TrackCmd::Nenhum) {
+		} else if (rep.track != TrackCmd::Nenhum && (!hasStatus || rep.track == TrackCmd::Http) && !rep.trackStatus) {
+			// sem como saber o estado de antes (sem leitura VISCA, ou só pela página confirmada por você)
 			line("Esta câmera não informa o estado do rastreamento: se ele estava ligado antes do teste, ligue de "
 			     "novo pelo botão IA.");
 		}
@@ -473,7 +488,8 @@ FeatureReport probeFeatures(const Camera &cam, const FeatureProbeOptions &opt)
 					break;
 				p.command(visca::presetSpeed(a, c.cmd, slot, 0x03), 600);
 				p.command(visca::presetRecall(a, slot), 300);
-				bool ok = opt.ask("A segunda ida ao preset " + std::to_string(slot) + " foi bem mais lenta que a primeira?");
+				bool ok = opt.ask("A segunda ida ao preset " + std::to_string(slot) + " foi bem mais lenta que a primeira?",
+						  abortAsk);
 				if (ok) {
 					rep.presetSpeed = c.cmd;
 					rep.presetProof = "confirmado por você";

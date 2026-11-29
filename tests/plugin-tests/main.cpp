@@ -480,6 +480,41 @@ static void testDock(Cam &cam)
 	check(cam.trackOns == on0 + 1 && gap >= 2.5, "preset primeiro; o rastreamento liga depois de a câmera chegar");
 	st.engine().setTracking("", false);
 	wait(300);
+
+	std::printf("\n[O] \"No ar\" que o plug-in passa ao motor, inclusive \"sem saber\" (R08)\n");
+	std::string camId = st.settings().cameras[0].id;
+	auto liveWith = [&](const char *src, bool live) {
+		fake::setActive("Câmera PTZ", live);
+		Settings s = st.settings();
+		s.cameras[0].obsSource = src;
+		st.apply(s);
+		st.refreshLive();
+		wait(200);
+		return st.engine().liveInfo(camId);
+	};
+	check(liveWith("", false) == LiveInfo::Desconhecido, "sem \"Fonte no OBS\": o motor recebe \"sem saber\"");
+	check(liveWith("Câmera PTZ (antigo)", false) == LiveInfo::Desconhecido, "fonte que não existe mais: \"sem saber\"");
+	check(liveWith("Câmera PTZ", true) == LiveInfo::NoAr, "fonte no Programa: \"no ar\"");
+	check(liveWith("Câmera PTZ", false) == LiveInfo::Fora, "fonte fora do Programa: \"fora do ar\"");
+
+	std::printf("\n[P] Cena com \"Desligar o rastreamento\" e a câmera no ar (R17)\n");
+	liveWith("Câmera PTZ", true);
+	st.engine().setTracking("", true, Engine::Ask::Confirmado);
+	wait(500);
+	check(cam.tracking, "IA ligada com a câmera no ar (confirmado)");
+	{
+		Settings s = st.settings();
+		s.scenePresets.clear();
+		s.scenePresets.push_back({"Final", s.cameras[0].id, -1, true, 2}); // na Prévia: só desligar a IA
+		st.apply(s);
+		wait(200);
+	}
+	int offs0 = cam.trackOffs;
+	g_preview = "Final";
+	st.onSceneChanged(true, "Final", true);
+	wait(300);
+	check(cam.trackOffs == offs0 + 1 && !cam.tracking, "câmera no ar: o \"desligar\" da cena vai na hora");
+	liveWith("Câmera PTZ", false);
 }
 
 int main(int argc, char **argv)
