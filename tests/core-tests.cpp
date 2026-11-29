@@ -558,6 +558,46 @@ TEST(gravar_preset_so_confirma_com_resposta)
 	}
 }
 
+// Centro do analógico ao conectar/reativar (auditoria da 1.2.3, M1): zona morta com piso de 2%, em Pan, Tilt e Zoom.
+TEST(centro_do_controle_com_piso_de_2_por_cento)
+{
+	MotionSettings def;
+	CHECK(def.pan.deadzone == 0.12 && def.tilt.deadzone == 0.12 && def.zoom.deadzone == 0.10); // padrões intocados
+	CHECK(interp::centerTolerance(0.0) == interp::kCenterFloor);
+	CHECK(interp::centerTolerance(0.01) == interp::kCenterFloor);
+	CHECK(interp::centerTolerance(0.02) == 0.02);
+	CHECK(interp::centerTolerance(0.05) == 0.05);
+	CHECK(interp::centerTolerance(0.12) == 0.12);
+	AxisMap map; // zoom no eixo 4 (analógico direito)
+	auto at = [](int axis, double v) {
+		InterpretedInput in;
+		(axis == 0 ? in.x : axis == 1 ? in.y : in.z) = v;
+		return in;
+	};
+	const double zones[] = {0.0, 0.01, 0.02, 0.05, 0.12};
+	for (int axis = 0; axis < 3; axis++) {
+		for (double dz : zones) {
+			MotionSettings m;
+			(axis == 0 ? m.pan : axis == 1 ? m.tilt : m.zoom).deadzone = dz;
+			double tol = std::max(0.02, dz);
+			for (double sign : {1.0, -1.0}) {
+				CHECK(interp::sticksCentered(at(axis, sign * 1.53e-5), m, map)); // centro real do DirectInput
+				CHECK(interp::sticksCentered(at(axis, sign * tol * 0.95), m, map)); // folga dentro da tolerância
+				CHECK(interp::sticksCentered(at(axis, sign * tol), m, map));        // no limite
+				CHECK(!interp::sticksCentered(at(axis, sign * (tol + 0.005)), m, map)); // inclinado
+				CHECK(!interp::sticksCentered(at(axis, sign * 0.8), m, map));
+			}
+		}
+	}
+	// sem eixo de zoom mapeado, o zoom não conta
+	AxisMap noZoom;
+	noZoom.zoomAxis = -1;
+	MotionSettings m0;
+	m0.zoom.deadzone = 0.0;
+	CHECK(interp::sticksCentered(at(2, 0.9), m0, noZoom));
+	CHECK(!interp::sticksCentered(at(2, 0.9), m0, map));
+}
+
 // "Joystick desativado" (v1.2.3): no Windows este é o leitor DirectInput de verdade (no servidor do GitHub não há
 // controle ligado). Soltar e reabrir várias vezes não pode travar, demorar nem falhar; depois de soltar, a leitura
 // volta a abrir tudo do zero.

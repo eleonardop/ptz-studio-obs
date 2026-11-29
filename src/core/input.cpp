@@ -74,6 +74,17 @@ InterpretedInput interpret(const InputSnapshot &s, const AxisMap &map, const std
 	return r;
 }
 
+double centerTolerance(double deadzone)
+{
+	return std::max(kCenterFloor, deadzone);
+}
+
+bool sticksCentered(const InterpretedInput &in, const MotionSettings &m, const AxisMap &map)
+{
+	return std::fabs(in.x) <= centerTolerance(m.pan.deadzone) && std::fabs(in.y) <= centerTolerance(m.tilt.deadzone) &&
+	       (map.zoomAxis < 0 || std::fabs(in.z) <= centerTolerance(m.zoom.deadzone));
+}
+
 } // namespace interp
 
 void ButtonRouter::reset()

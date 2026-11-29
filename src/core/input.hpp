@@ -34,6 +34,12 @@ constexpr double kAnalogFloor = 0.03;
 double triggerAmount(double delta, bool plusSide, double rest);
 InterpretedInput interpret(const InputSnapshot &s, const AxisMap &map, const std::array<double, 8> &rest,
 			   const std::vector<int> &watchedAxisInputs);
+// Analógico "no centro" ao conectar ou reativar o controle: dentro da zona morta de cada eixo, com piso de 2%
+// (o mesmo que o controlador usa para considerar a entrada parada). Sem o piso, zona morta 0% ou menor que a folga
+// do analógico nunca reconhecia o centro e o GameSir não movia mais (auditoria da 1.2.3, M1).
+constexpr double kCenterFloor = 0.02;
+double centerTolerance(double deadzone);
+bool sticksCentered(const InterpretedInput &in, const MotionSettings &m, const AxisMap &map);
 } // namespace interp
 
 class ButtonRouter {

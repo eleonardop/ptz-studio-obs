@@ -1,7 +1,8 @@
 // PTZ Studio OBS - testes de segurança do rastreamento por IA, das paradas (STOP), da velocidade do preset e do
 // teste de recursos, com câmeras, página web e GameSir SIMULADOS (Linux). Vieram da auditoria da v1.2.0: cada
 // cenário reproduz um problema encontrado nela e confere a correção da v1.2.1. Os cenários "a..." e "s1" vieram da
-// auditoria da v1.2.1 e conferem a correção da v1.2.2.
+// auditoria da v1.2.1 e conferem a correção da v1.2.2; "j1" a "j7" são da v1.2.3 (joystick ativo/desativado) e
+// "j8" e "j9" vieram da auditoria da v1.2.3 e conferem a correção da v1.2.4.
 // Uso: ./ia-safety-test [cenário]. Compilar SEM src/platform/joystick-dinput.cpp (o GameSir simulado vem daqui).
 // Copyright (C) 2026 eleonardop - GPL-2.0-or-later
 #include "../src/core/engine.hpp"
@@ -35,6 +36,7 @@ using namespace std::chrono_literals;
 struct JoyState {
 	std::atomic<bool> connected{false};
 	std::atomic<double> x{0}, y{0};
+	std::atomic<double> z{0}; // analógico direito (eixo 4 = zoom no mapeamento padrão)
 	std::atomic<int> button{-1}; // botão apertado (-1 = nenhum)
 	std::atomic<long long> polls{0};
 	std::atomic<int> suspends{0};    // "Joystick desativado": quantas vezes o plug-in soltou o controle
@@ -56,7 +58,7 @@ public:
 		int b = g_js.button.load();
 		if (b >= 0 && b < 12)
 			s.buttons[b] = true;
-		s.axes = {0.5 + 0.5 * g_js.x.load(), 0.5 - 0.5 * g_js.y.load(), 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+		s.axes = {0.5 + 0.5 * g_js.x.load(), 0.5 - 0.5 * g_js.y.load(), 0.5, 0.5, 0.5 - 0.5 * g_js.z.load(), 0.5, 0.5, 0.5};
 		s.pov = -1;
 		return true;
 	}
@@ -629,6 +631,7 @@ struct Rig {
 		g_js.connected = joy;
 		g_js.x = 0;
 		g_js.y = 0;
+		g_js.z = 0;
 		g_js.button = -1;
 	}
 	void start(std::function<void(Settings &)> tweak = nullptr)
@@ -2068,6 +2071,102 @@ int main(int argc, char **argv)
 		EXPECT(g_js.suspends - s0 == 20, "cada desativação soltou o controle");
 		EXPECT(badDrives == 0, "nenhum movimento com o joystick desativado");
 		EXPECT(!r.A.driving(), "a câmera terminou parada");
+	}
+
+	// ======================================================== v1.2.4: correções da auditoria da 1.2.3 (M1 e B2)
+	if (want("j8-zona-morta-baixa")) {
+		std::printf("\n[J8] Zona morta 0%% e 1%% (abaixo do piso de 2%%): o centro é reconhecido em Pan, Tilt e Zoom\n");
+		const char *axisName[3] = {"Pan", "Tilt", "Zoom"};
+		auto axisRef = [](int a) -> std::atomic<double> & { return a == 0 ? g_js.x : a == 1 ? g_js.y : g_js.z; };
+		for (int axis = 0; axis < 3; axis++) {
+			for (double dz : {0.0, 0.01}) {
+				std::printf("  - %s, zona morta %.0f%%\n", axisName[axis], dz * 100);
+				Rig r(19970 + axis * 4 + (dz > 0 ? 2 : 0));
+				auto &v = axisRef(axis);
+				v = 0.015; // folga natural do analógico (1,5%): dentro do piso de 2%
+				r.start([dz](Settings &s) {
+					s.motion.pan.deadzone = dz;
+					s.motion.tilt.deadzone = dz;
+					s.motion.zoom.deadzone = dz;
+				});
+				EXPECT(!r.e.status().waitingNeutral, "ao abrir o OBS: centro reconhecido (antes: \"Solte o analógico\" sem fim)");
+				setJoy(r.e, false);
+				sleepS(0.4);
+				setJoy(r.e, true);
+				sleepS(1.2);
+				EXPECT(!r.e.status().waitingNeutral, "ao reativar: centro reconhecido");
+				r.A.clear();
+				v = 0.9;
+				sleepS(0.7);
+				bool moved = axis == 2 ? r.A.count(Cam::isZoomMove) > 0 : r.A.driving();
+				v = 0.015;
+				sleepS(0.4);
+				EXPECT(moved, "o GameSir move a câmera (o eixo testado)");
+				v = 0;
+			}
+		}
+		std::printf("  - limites: zona morta 0%% com 3%% de inclinação; zona morta 5%% com 4%% e 6%%\n");
+		Rig r(19984);
+		r.start([](Settings &s) { s.motion.pan.deadzone = 0.0; });
+		auto reactivateWith = [&](double x) {
+			setJoy(r.e, false);
+			sleepS(0.3);
+			g_js.x = x;
+			setJoy(r.e, true);
+			sleepS(1.0);
+			return r.e.status().waitingNeutral;
+		};
+		EXPECT(reactivateWith(0.03), "zona morta 0%, analógico a 3%: fora do piso de 2%, espera o centro");
+		g_js.x = 0.019;
+		sleepS(0.3);
+		EXPECT(!r.e.status().waitingNeutral, "voltou para 1,9%: centro reconhecido");
+		{
+			Settings s = *r.e.settings();
+			s.motion.pan.deadzone = 0.05; // acima do piso: vale a configuração
+			r.e.applySettings(s);
+		}
+		EXPECT(!reactivateWith(0.04), "zona morta 5%, analógico a 4%: centro (respeita a configuração)");
+		EXPECT(reactivateWith(0.06), "zona morta 5%, analógico a 6%: espera o centro");
+		g_js.x = 0;
+		sleepS(0.3);
+		EXPECT(!r.e.status().waitingNeutral, "no centro: liberado");
+	}
+	if (want("j9-queda-esperando-centro")) {
+		std::printf("\n[J9] GameSir cai enquanto o plug-in espera o centro (e com o X apertado)\n");
+		Rig r(19990);
+		r.start();
+		setJoy(r.e, false);
+		sleepS(0.3);
+		g_js.x = 0.8;
+		g_js.button = 2; // X (Parar) apertado
+		setJoy(r.e, true);
+		sleepS(1.2);
+		EXPECT(r.e.status().waitingNeutral, "reativado inclinado: espera o centro");
+		g_js.connected = false;
+		sleepS(0.8);
+		auto st = r.e.status();
+		EXPECT(!st.joystickConnected && !st.waitingNeutral, "sem controle: o painel não pede \"Solte o analógico\"");
+		r.A.clear();
+		r.e.takeMessages();
+		g_js.connected = true; // volta ainda inclinado e com o X apertado
+		sleepS(1.2);
+		auto m = r.e.takeMessages();
+		dumpMsgs(m);
+		EXPECT(r.e.status().waitingNeutral, "na volta: espera o centro de novo");
+		EXPECT(r.A.count(Cam::isDrive) == 0, "na volta inclinado: nenhum movimento");
+		EXPECT(!hasMsg(m, "Movimentos parados"), "o X que já estava apertado não disparou");
+		g_js.button = -1;
+		g_js.x = 0;
+		sleepS(0.3);
+		EXPECT(!r.e.status().waitingNeutral, "analógico no centro: liberado");
+		g_js.x = 0.8;
+		sleepS(0.5);
+		EXPECT(r.A.driving(), "depois do centro, move");
+		g_js.x = 0;
+		sleepS(0.3);
+		pressButton(2);
+		sleepS(0.3);
+		EXPECT(hasMsg(r.e.takeMessages(), "Movimentos parados"), "X solto e apertado de novo: funciona");
 	}
 
 	std::printf("\nRESULTADO: %d falha(s) (%d verificações)\n", g_bad, g_good + g_bad);

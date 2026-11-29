@@ -1091,8 +1091,8 @@ void Engine::loop()
 			const auto &watch = (rest_.ready && viewWanted) ? watchedAll_ : watched_;
 			InterpretedInput in = interp::interpret(snap_, s->axisMap, rest_.rest, watch);
 			// recém-conectado (ou reativado): o que já estava inclinado ou apertado não vira comando
-			bool centered = std::fabs(in.x) <= s->motion.pan.deadzone && std::fabs(in.y) <= s->motion.tilt.deadzone &&
-					(s->axisMap.zoomAxis < 0 || std::fabs(in.z) <= s->motion.zoom.deadzone);
+			// (centro = zona morta com piso de 2%, como no controlador)
+			bool centered = interp::sticksCentered(in, s->motion, s->axisMap);
 			if (fresh) {
 				joyHeldAtConnect_ = in.pressed;
 				joyNeedCenter_ = !centered;
@@ -1165,6 +1165,10 @@ void Engine::loop()
 				if (ctl_->moving())
 					ctl_->safetyStop("controle desconectado");
 				joyConnected_ = false;
+				// a espera do centro e os botões guardados eram desta conexão: sem controle, o painel não pede
+				// "Solte o analógico". Na volta, a 1ª leitura calcula tudo de novo (centro e botões apertados).
+				joyNeedCenter_ = false;
+				joyHeldAtConnect_.clear();
 				{
 					std::lock_guard<std::mutex> g(viewMu_);
 					joyName_.clear();

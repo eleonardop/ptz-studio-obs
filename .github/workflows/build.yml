@@ -38,7 +38,7 @@ jobs:
           g++ -std=c++17 -O1 -g -fsanitize=thread -pthread tests/features-test.cpp $CORE -o features-tsan
           ./features-tsan
 
-      - name: Segurança da IA, das paradas e do teste de recursos (cenários das auditorias da 1.2.0 e da 1.2.1)
+      - name: Segurança da IA, das paradas, do teste de recursos e do joystick (cenários das auditorias da 1.2.0, da 1.2.1 e da 1.2.3)
         run: |
           CORE="src/core/visca.cpp src/core/settings.cpp src/core/motion.cpp src/core/input.cpp src/core/controller.cpp src/core/net.cpp src/core/engine.cpp src/core/perf.cpp src/core/features.cpp"
           g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined -pthread tests/ia-safety-test.cpp $CORE -o ia-asan

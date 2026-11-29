@@ -156,8 +156,10 @@ public:
 	}
 
 	// Solta o GameSir: Unacquire + Release do dispositivo e Release do DirectInput desta thread. A thread de busca
-	// continua dormindo (ela só enumera quando o ciclo pede, e enumerar não prende o controle): nada é esperado
-	// aqui, para o STOP do movimento e o ciclo de controle nunca atrasarem.
+	// continua viva e dormindo, com o DirectInput dela (sem dispositivo aberto). Um pedido de busca que já estava na
+	// fila ainda pode fazer UMA enumeração, que só lista os controles: abrir e adquirir só acontece em poll(), que o
+	// motor não chama com o joystick desativado. Nada é esperado aqui, para o STOP do movimento e o ciclo de controle
+	// nunca atrasarem.
 	void suspend() override
 	{
 		release();

@@ -1,4 +1,45 @@
-# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.3)
+# PTZ Studio para OBS – Relatório de implementação e testes (versão 1.2.4)
+
+## Versão 1.2.4: correções da auditoria da 1.2.3 (sem mudar a arquitetura)
+
+Correção de manutenção antes do teste físico. Os IDs são os do relatório da auditoria da 1.2.3. Nada mudou no
+compartilhamento do DirectInput, no ativar/desativar, nos STOPs, na IA, no ON AIR, nos presets, nas cenas, nas setas,
+no teclado, no VISCA nem na instalação.
+
+| ID | Problema na 1.2.3 | Correção na 1.2.4 | Teste |
+|---|---|---|---|
+| M1 | O "centro" do analógico (ao conectar ou reativar) era a zona morta pura: com 0% (ou abaixo da folga do analógico), o GameSir nunca mais movia e o painel ficava em "Solte o analógico" | Centro = `max(2%, zona morta)` em Pan, Tilt e Zoom (`interp::sticksCentered`), o mesmo piso de 2% que o controlador usa para "parado". Os padrões (12%, 12%, 10%) não mudaram | `core-tests` `centro_do_controle_com_piso_de_2_por_cento`; `j8-zona-morta-baixa` |
+| B2 | Se o GameSir caía enquanto o plug-in esperava o centro, o painel continuava em "Solte o analógico" sem controle | Na queda, `joyNeedCenter_` e `joyHeldAtConnect_` são limpos. Na volta, tudo é calculado de novo: centro exigido e botão que já estava apertado só vale depois de solto e apertado de novo | `j9-queda-esperando-centro` |
+
+**Textos corrigidos (sem mudança de comportamento):**
+* **I1.** Desativado, o plug-in solta o dispositivo (`Unacquire` + `Release`) e o DirectInput da thread do ciclo. A
+  thread de busca **continua viva, dormindo**, com o objeto DirectInput dela, que não abre nenhum dispositivo.
+* **I2.** Um pedido de busca que já estava na fila pode ainda fazer **uma** enumeração depois de desativar. Enumerar
+  só lista os controles: abrir e adquirir só acontece em `poll()`, que não é chamado com o joystick desativado.
+* **I5.** Os totais de testes têm duas medidas: **linhas `[ok]`** (o `core-tests` conta 1 por grupo e o
+  `engine-sim-test` imprime "ok:" e não entra) e **verificações individuais** (cada conferência). Elas não são a
+  mesma coisa; a tabela abaixo dá as duas.
+* **I7.** O nome do passo do Actions passou a citar também a auditoria da 1.2.3 (as anteriores continuam no nome).
+* **B1.** Os reforços de STOP da 1.2.2 continuam iguais: depois do último movimento que o plug-in mandou (GameSir,
+  setas ou atalhos, inclusive ao desativar no meio do movimento), STOPs saem por cerca de **6 s** (aos 0,03, 0,09,
+  0,25, 0,6, 1,2, 2,0, 3,5 e 5,5 s). Se o PTZ Studio Windows mover a mesma câmera nesse intervalo, ela pode dar
+  trancos. Espere uns 6 s depois do último movimento pelo plug-in antes de mover pelo outro programa.
+
+**Resultado da suíte (Linux, ASan/UBSan e TSan):**
+
+| Suíte | Linhas `[ok]` | Verificações individuais |
+|---|---|---|
+| `core-tests` (lógica; também no Windows) | 27 (1 por grupo) | 308 |
+| `engine-sim-test` (ASan/UBSan e TSan) | 0 (imprime "ok:") | 32 |
+| `engine-safety-test` (ASan/UBSan e TSan) | 90 | 90 |
+| `features-test` (ASan/UBSan e TSan) | 104 | 104 |
+| `ia-safety-test` (ASan/UBSan e TSan) | 348 | 348 |
+| `plugin-tests` (ASan) | 57 | 57 |
+| **Total** | **626** | **939** |
+
+Na 1.2.3, as mesmas medidas eram 563 linhas `[ok]` e 719 verificações individuais. Nenhum teste foi retirado ou
+afrouxado: a 1.2.4 só acrescenta (o grupo `centro_do_controle_com_piso_de_2_por_cento` com 158 verificações, e os
+cenários `j8` e `j9` com 31). Os cenários novos falham na 1.2.3 (19 de 23 no `j8`, 1 de 8 no `j9`) e passam na 1.2.4.
 
 ## Versão 1.2.3: joystick ativo/desativado (usar o mesmo GameSir no PTZ Studio Windows)
 
@@ -13,8 +54,10 @@ NonExclusive`). Nenhum dos dois pega o controle com exclusividade. Ao desativar:
 1. no mesmo ciclo de controle, eixos, gatilhos e botões do GameSir são zerados e o controlador manda o STOP do
    movimento dele, como ao soltar o analógico (setas, atalhos, presets, cenas e IA não mudam; não é o Parar geral);
 2. logo depois desse ciclo, `Joystick::suspend()` faz `Unacquire` e `Release` do dispositivo e `Release` do
-   DirectInput: o plug-in fica sem nenhum vínculo com o controle e para de ler (zero leituras). A thread de busca
-   continua dormindo, sem enumerar nada; soltar não espera nada (o ciclo de controle não para).
+   DirectInput da thread do ciclo: nenhum dispositivo fica aberto e o plug-in para de ler (zero leituras). A thread
+   de busca continua viva, dormindo, com o objeto DirectInput dela (sem dispositivo); um pedido de busca que já
+   estava na fila pode fazer uma enumeração, que só lista os controles (texto corrigido na 1.2.4). Soltar não espera
+   nada (o ciclo de controle não para).
 
 Ao reativar, a leitura abre tudo do zero (DirectInput, busca e dispositivo). Valores antigos não são reaproveitados.
 Se o analógico estiver inclinado, ele só move depois de passar pelo centro. Um botão que já estava apertado só vale
@@ -46,6 +89,7 @@ mandar comandos à câmera por vez.
 
 **Limitações:**
 * Com o joystick ativo nos dois programas, os dois mandam comandos para a câmera ao mesmo tempo: use um de cada vez.
+* Reforços de STOP por cerca de 6 s depois do último movimento do plug-in (ver B1 na 1.2.4).
 * Mesmo com o joystick desativado, o plug-in continua conectado à câmera. Se essa conexão cair e voltar enquanto o PTZ
   Studio Windows estiver movendo a câmera, o plug-in manda o STOP de reconexão da 1.2.2, e a câmera para. É só mover
   de novo.
@@ -219,7 +263,8 @@ reenvio de presets, "segurar para confirmar" no Home e no Gravar preset.
 
 ## 2. Testes automáticos (rodam a cada envio ao GitHub)
 
-**Lógica (Linux e Windows), 26 testes, 150 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets, funções de velocidade, zoom em qualquer %, combinações em qualquer ordem, vigia, confirmação da gravação e soltar/reabrir o controle):
+**Lógica (Linux e Windows), 27 testes, 308 verificações, todos aprovados** (inclui guardião, ciclo adaptativo, lista de presets, funções de velocidade, zoom em qualquer %, combinações em qualquer ordem, vigia, confirmação da gravação, soltar/reabrir o controle e o centro do analógico com
+piso de 2%):
 
 * bytes VISCA de pan/tilt/zoom/preset/Home, cabeçalho do VISCA over IP e leitura das respostas;
 * analógico para a direita move só o Pan; ao soltar, a parada sai no mesmo ciclo e é reforçada e depois termina;
@@ -250,7 +295,7 @@ chamado por duas threads (`tests/engine-safety-test.cpp`).
 `tests/features-test.cpp`, com AddressSanitizer e ThreadSanitizer.
 
 **Segurança da IA, das paradas, do teste de recursos e do joystick ativo/desativado (cenários das auditorias da
-1.2.0 e da 1.2.1 e da versão 1.2.3), 143 verificações:** GameSir caindo e Parar com
+1.2.0, da 1.2.1 e da 1.2.3), 174 verificações:** GameSir caindo e Parar com
 a IA ligada, rede caindo com a IA (inclusive comando perdido), fechar e abrir o OBS com a câmera rastreando, Home e
 preset com a IA, IA agendada pela cena contra o operador e contra o "no ar", troca de câmera, IA mudada pelo controle
 remoto, velocidade do preset no teste, teste de recursos com câmera desligada, lenta, ocupada, com suporte parcial e
@@ -259,8 +304,9 @@ da 1.2.1: IA agendada contra troca de câmera e foco, mensagens do Parar (rede c
 rastreando), limite de velocidade sem saber do no ar, pergunta do teste com a câmera entrando no ar, página web fora
 do ar e de volta, velocidade original do preset, teste pela página cancelado e "Aplicar configurações" com o analógico
 inclinado; da 1.2.3: joystick desativado no meio do movimento, com a IA ligada, com setas e atalhos, reativado
-inclinado ou no centro, sem controle, controle que cai e volta e 20 alternâncias (`tests/ia-safety-test.cpp`, com
-AddressSanitizer e ThreadSanitizer).
+inclinado ou no centro, sem controle, controle que cai e volta e 20 alternâncias; da 1.2.4: zona morta 0% e 1% em
+Pan, Tilt e Zoom e os limites do piso de 2%, e o controle que cai enquanto o plug-in espera o centro
+(`tests/ia-safety-test.cpp`, com AddressSanitizer e ThreadSanitizer).
 
 **Lado OBS/Qt fora do OBS (funções do OBS simuladas), 17 grupos, 57 verificações:** proteção de cena na Prévia (com e
 sem fonte, fonte renomeada), preset esperando a câmera sair do ar, Home só segurando, seta segurada com perda de foco,

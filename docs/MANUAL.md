@@ -12,7 +12,7 @@ LJ510-30X-N).
 ## 1. Instalação
 
 1. Feche o OBS Studio.
-2. Execute `PTZ-Studio-OBS-Instalador-1.2.3.exe` e siga o assistente (ele pede permissão de administrador).
+2. Execute `PTZ-Studio-OBS-Instalador-1.2.4.exe` e siga o assistente (ele pede permissão de administrador).
 3. Abra o OBS. Em **Docks** (menu superior) marque **PTZ Studio** e **PTZ Presets** e arraste os dois para onde
    quiser (ver a seção 3).
 
@@ -176,6 +176,14 @@ mapeamento, é a mesma escolha.
 
 Use **um programa de cada vez** com o controle: com o joystick ativo nos dois, os dois mandam comandos para a câmera.
 Antes de reativar no plug-in, solte o controle no PTZ Studio Windows (ou feche-o).
+
+**Espere uns 6 segundos ao trocar de programa.** Depois de cada movimento que o plug-in manda (GameSir, setas ou
+atalhos), ele repete a ordem de parar por cerca de 6 segundos, por segurança (a rede pode perder uma ordem). Se o PTZ
+Studio Windows mover a mesma câmera nesse intervalo, ela pode dar pequenos trancos. O PTZ Studio Windows faz o mesmo
+depois dos movimentos dele.
+
+Desativado, o plug-in fecha o controle no Windows e não o lê mais. Uma parte dele, que só procura controles ligados,
+continua aberta e parada, sem segurar o GameSir.
 
 ### Velocidade pelo controle
 
